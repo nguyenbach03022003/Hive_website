@@ -1,0 +1,24 @@
+version: 3
+
+roots:
+  hive_root: "agents"
+  knowledge_root: "workspace/wiki"
+  raw_root: "workspace/raw"
+
+paths:
+  harness_root: "agents/Doc_Agent"
+  global_stack: "agents/Doc_Agent/docs/stack.md"
+  project_stack_pattern: "agents/projects/[project]/stack.md"
+  gotcha_root: "agents/Doc_Agent/docs/gotchas"
+  wiki_search_roots:
+    - "workspace/wiki"
+    - "agents"
+  output_drafts: "workspace/wiki/private/_draft"
+
+artifacts:
+  anti_patterns: "agents/Doc_Agent/docs/anti-patterns.md"
+  templates_dir: "agents/Doc_Agent/templates"
+  gotcha_template: "agents/Doc_Agent/docs/gotchas/gotcha-note.md"
+
+messages:
+  completion_template: "Draft [filename] ready in workspace/wiki/private/_draft/. Research: [N] wiki matches · [M] gotcha hits · [K] anti-pattern flags · confidence: [level]."

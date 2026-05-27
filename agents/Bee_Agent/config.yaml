@@ -1,0 +1,29 @@
+version: 3
+
+roots:
+  hive_root: "agents"
+  knowledge_root: "workspace/wiki"
+  website_root: "apps/website"
+  database_root: "."
+
+paths:
+  harness_root: "agents/Bee_Agent"
+  synthesis_root: "workspace/wiki/synthesis"
+  website_index: "apps/website/index.html"
+  website_styles: "apps/website/styles.css"
+  website_app: "apps/website/app.js"
+  website_server: "apps/website/server.mjs"
+  website_build: "apps/website/build-pages.mjs"
+  knowledge_pages_root: "apps/website/knowledge"
+  database_file: "mysql://DB_HOST:DB_PORT/DB_NAME#knowledge_items"
+  style_search_roots:
+    - "apps/website"
+    - "workspace/wiki/synthesis"
+
+artifacts:
+  workflow: "agents/Bee_Agent/docs/workflow.md"
+  anti_patterns: "agents/Bee_Agent/docs/anti-patterns.md"
+  template: "agents/Bee_Agent/templates/knowledge-update.md"
+
+messages:
+  completion_template: "Published [filename] with [N] file write(s). Verified: [checks]. Remaining risk: [risk]."

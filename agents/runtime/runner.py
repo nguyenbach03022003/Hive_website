@@ -1,0 +1,2281 @@
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+import mysql.connector
+from dotenv import load_dotenv
+from openai import OpenAI
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+AGENTS_DIR = SCRIPT_DIR.parent
+REPO_ROOT = AGENTS_DIR.parent
+INTERVIEW_EVIDENCE_HEADING = "## PR Agent Interview Evidence"
+NEEDS_COMPLETION = "[Needs completion]"
+ROOT_ENV_PATH = REPO_ROOT / ".env"
+LOCAL_ENV_PATH = SCRIPT_DIR / ".env"
+
+
+@dataclass(frozen=True)
+class RunnerConfig:
+    raw_dir: Path
+    drafts_dir: Path
+    questions_dir: Path
+    synthesis_dir: Path
+    reports_dir: Path
+    stack_file: Path
+    doc_agent_dir: Path
+    pr_agent_dir: Path
+    coding_agent_dir: Path
+    website_dir: Path
+    database_path: Path
+
+
+def build_default_config(
+    output_dir: Path | None = None,
+    report_dir: Path | None = None,
+    synthesis_dir: Path | None = None,
+) -> RunnerConfig:
+    private_root = (output_dir.parent if output_dir else REPO_ROOT / "workspace" / "wiki" / "private").resolve()
+    return RunnerConfig(
+        raw_dir=(REPO_ROOT / "workspace" / "raw").resolve(),
+        drafts_dir=(output_dir or private_root / "_draft").resolve(),
+        questions_dir=(private_root / "question_draft").resolve(),
+        synthesis_dir=(synthesis_dir or REPO_ROOT / "workspace" / "wiki" / "synthesis").resolve(),
+        reports_dir=(report_dir or REPO_ROOT / "workspace" / "report").resolve(),
+        stack_file=(SCRIPT_DIR / "sample_stack.md").resolve(),
+        doc_agent_dir=(AGENTS_DIR / "Doc_Agent").resolve(),
+        pr_agent_dir=(AGENTS_DIR / "PR_Agent").resolve(),
+        coding_agent_dir=(AGENTS_DIR / "Bee_Agent").resolve(),
+        website_dir=(REPO_ROOT / "apps" / "website").resolve(),
+        database_path=(REPO_ROOT / "ops" / "schema.sql").resolve(),
+    )
+
+
+def read_file(filepath: Path) -> str | None:
+    try:
+        return filepath.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def normalize_text(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+
+
+def extract_config_value(config_text: str, key: str) -> str | None:
+    match = re.search(rf"(?m)^\s*{re.escape(key)}:\s*\"([^\"]+)\"", config_text)
+    if match:
+        return match.group(1)
+    match = re.search(rf"(?m)^\s*{re.escape(key)}:\s*'([^']+)'", config_text)
+    if match:
+        return match.group(1)
+    return None
+
+
+def extract_config_list(config_text: str, key: str) -> list[str]:
+    lines = config_text.splitlines()
+    items: list[str] = []
+    in_block = False
+    key_indent = 0
+    for line in lines:
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        if not in_block:
+            if re.match(rf"^\s*{re.escape(key)}:\s*$", line):
+                in_block = True
+                key_indent = indent
+            continue
+        if stripped and indent <= key_indent and not stripped.startswith("-"):
+            break
+        match = re.match(r'^\s*-\s*"([^"]+)"\s*$', line) or re.match(r"^\s*-\s*'([^']+)'\s*$", line)
+        if match:
+            items.append(match.group(1))
+    return items
+
+
+def resolve_repo_path(relative_path: str) -> Path:
+    return (REPO_ROOT / Path(relative_path)).resolve()
+
+
+def format_repo_relative(path: Path) -> str:
+    return path.relative_to(REPO_ROOT).as_posix()
+
+
+def extract_raw_metadata(raw_content: str, raw_note_path: Path) -> dict[str, str]:
+    metadata: dict[str, str] = {
+        "filename_stem": raw_note_path.stem,
+    }
+    title_match = re.search(r"(?m)^#\s+(.+)$", raw_content)
+    if title_match:
+        metadata["title"] = title_match.group(1).strip()
+    for field in ["Project", "Chip", "Toolchain", "RTOS", "Author"]:
+        match = re.search(rf"(?mi)^{field}:\s*(.+)$", raw_content)
+        if match:
+            metadata[field.lower()] = match.group(1).strip()
+    return metadata
+
+
+def collect_search_terms(metadata: dict[str, str]) -> list[str]:
+    terms: list[str] = []
+    for key in ["filename_stem", "title", "project", "chip"]:
+        value = metadata.get(key)
+        if value:
+            terms.append(value)
+    return terms
+
+
+def score_markdown_match(path: Path, terms: list[str], content: str | None = None) -> int:
+    relative_path = format_repo_relative(path)
+    haystacks = [normalize_text(path.stem), normalize_text(relative_path)]
+    if content:
+        haystacks.append(normalize_text(content[:4000]))
+    score = 0
+    if "/synthesis/" in relative_path:
+        score += 8
+    elif "/_draft/" in relative_path:
+        score += 2
+    elif "/question_draft/" in relative_path:
+        score -= 1
+    elif relative_path.startswith("agents/"):
+        score -= 2
+    for term in terms:
+        normalized_term = normalize_text(term)
+        if not normalized_term:
+            continue
+        if any(normalized_term in haystack for haystack in haystacks):
+            score += 5
+            continue
+        term_tokens = [token for token in normalized_term.split() if len(token) >= 3]
+        if term_tokens and any(all(token in haystack for token in term_tokens) for haystack in haystacks):
+            score += 3
+            continue
+        overlap = 0
+        for haystack in haystacks:
+            overlap = max(overlap, sum(1 for token in term_tokens if token in haystack))
+        score += overlap
+    return score
+
+
+def search_markdown_roots(roots: list[str], terms: list[str], limit: int = 8) -> list[Path]:
+    candidates: list[tuple[int, Path]] = []
+    seen: set[Path] = set()
+    for root in roots:
+        root_path = resolve_repo_path(root)
+        if not root_path.exists():
+            continue
+        for path in root_path.rglob("*.md"):
+            resolved = path.resolve()
+            if resolved in seen:
+                continue
+            score = score_markdown_match(resolved, terms)
+            if score > 0:
+                candidates.append((score, resolved))
+                seen.add(resolved)
+    candidates.sort(key=lambda item: (-item[0], str(item[1])))
+    return [path for _, path in candidates[:limit]]
+
+
+def llm_wiki_api_base() -> str:
+    return os.environ.get("LLM_WIKI_API_BASE", "http://127.0.0.1:19828/api/v1").rstrip("/")
+
+
+def llm_wiki_api_token() -> str:
+    return os.environ.get("LLM_WIKI_API_TOKEN", "hiveweb-local-token")
+
+
+def llm_wiki_project_id() -> str:
+    project_root = Path(os.environ.get("LLM_WIKI_PROJECT_ROOT", REPO_ROOT / "workspace" / "llm_wiki" / "projects" / "hive-web")).resolve()
+    return str(project_root).replace("\\", "/")
+
+
+def mysql_connection_config() -> dict[str, object]:
+    return {
+        "host": os.environ.get("DB_HOST", "127.0.0.1"),
+        "port": int(os.environ.get("DB_PORT", "3306")),
+        "user": os.environ.get("DB_USER", "root"),
+        "password": os.environ.get("DB_PASSWORD", ""),
+        "database": os.environ.get("DB_NAME", "hive_web"),
+    }
+
+
+def call_llm_wiki_api(path: str, *, method: str = "GET", payload: dict[str, object] | None = None, timeout: float = 5.0) -> dict[str, object]:
+    url = f"{llm_wiki_api_base()}{path}"
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"}
+    token = llm_wiki_api_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = Request(url, data=body, headers=headers, method=method)
+    with urlopen(request, timeout=timeout) as response:
+        charset = response.headers.get_content_charset() or "utf-8"
+        return json.loads(response.read().decode(charset))
+
+
+def search_llm_wiki(terms: list[str], *, limit: int = 8) -> tuple[list[str], str]:
+    project_id = quote(llm_wiki_project_id(), safe="")
+    seen: set[str] = set()
+    matches: list[str] = []
+    mode = "unavailable"
+    for term in terms:
+        query = term.strip()
+        if not query:
+            continue
+        response = call_llm_wiki_api(
+            f"/projects/{project_id}/search",
+            method="POST",
+            payload={"query": query, "topK": limit, "includeContent": False},
+        )
+        mode = str(response.get("mode") or mode)
+        for result in response.get("results", []):
+            if not isinstance(result, dict):
+                continue
+            path = result.get("path")
+            if not isinstance(path, str) or not path.strip() or path in seen:
+                continue
+            seen.add(path)
+            matches.append(path)
+            if len(matches) >= limit:
+                return matches, mode
+    return matches, mode
+
+
+def infer_vendor_family(chip: str) -> tuple[str | None, str | None]:
+    upper_chip = chip.upper()
+    if upper_chip.startswith("STM32"):
+        family_match = re.match(r"STM32([A-Z0-9]+)", upper_chip)
+        if family_match:
+            family = family_match.group(1).lower()
+            return "stm32", family[0] if family else None
+    return None, None
+
+
+def build_doc_tool_outputs(config: RunnerConfig, raw_note_path: Path, raw_content: str, today: str) -> str:
+    config_text = read_file(config.doc_agent_dir / "config.yaml") or ""
+    wiki_roots = extract_config_list(config_text, "wiki_search_roots")
+    project_stack_pattern = extract_config_value(config_text, "project_stack_pattern") or "agents/projects/[project]/stack.md"
+    global_stack = extract_config_value(config_text, "global_stack") or "agents/docs/stack.md"
+    gotcha_root = extract_config_value(config_text, "gotcha_root") or "agents/docs/gotchas"
+
+    metadata = extract_raw_metadata(raw_content, raw_note_path)
+    search_terms = collect_search_terms(metadata)
+    wiki_match_mode = "llm_wiki"
+    try:
+        llm_wiki_matches, api_mode = search_llm_wiki(search_terms)
+        wiki_matches = [resolve_repo_path(path) for path in llm_wiki_matches]
+    except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
+        wiki_match_mode = "local-fallback"
+        wiki_matches = search_markdown_roots(wiki_roots, search_terms)
+    else:
+        if api_mode and api_mode != "unavailable":
+            wiki_match_mode = f"llm_wiki:{api_mode}"
+
+    project = metadata.get("project")
+    project_stack_path = resolve_repo_path(project_stack_pattern.replace("[project]", project)) if project else None
+    global_stack_path = resolve_repo_path(global_stack)
+    stack_status = "[stack.md NOT FOUND]"
+    stack_content = None
+    if project_stack_path and project_stack_path.exists():
+        stack_status = f"FOUND: {project_stack_path.relative_to(REPO_ROOT)}"
+        stack_content = read_file(project_stack_path)
+    elif global_stack_path.exists():
+        stack_status = f"FOUND: {global_stack_path.relative_to(REPO_ROOT)}"
+        stack_content = read_file(global_stack_path)
+
+    gotcha_matches: list[Path] = []
+    chip = metadata.get("chip")
+    if chip:
+        vendor, family = infer_vendor_family(chip)
+        if vendor and family:
+            gotcha_matches = search_markdown_roots([f"{gotcha_root}/{vendor}/{family}"], [chip, vendor, family], limit=5)
+
+    wiki_lines = "\n".join(f"  - {format_repo_relative(path)}" for path in wiki_matches) if wiki_matches else "  - [No wiki matches found]"
+    gotcha_lines = "\n".join(f"  - {format_repo_relative(path)}" for path in gotcha_matches) if gotcha_matches else "  - [No gotcha matches found]"
+    stack_excerpt = stack_content[:1200].strip() if stack_content else "[stack.md NOT FOUND]"
+
+    return (
+        f"- get_current_date: {today}\n"
+        f"- search_wiki:\n"
+        f"  Backend: {wiki_match_mode}\n"
+        f"  Search roots: {', '.join(wiki_roots) if wiki_roots else '[NOT CONFIGURED]'}\n"
+        f"  Terms: {', '.join(search_terms) if search_terms else '[none extracted]'}\n"
+        f"  Note: Prefer canonical matches under workspace/wiki/synthesis over drafts or question files when the same issue appears multiple times.\n"
+        f"  Matches:\n{wiki_lines}\n"
+        f"- read_stack_config:\n"
+        f"  Status: {stack_status}\n"
+        f"  Content excerpt:\n{stack_excerpt}\n"
+        f"- search_gotchas:\n"
+        f"  Root: {gotcha_root}\n"
+        f"  Matches:\n{gotcha_lines}"
+    )
+
+
+def excerpt_text(content: str | None, limit: int = 500) -> str:
+    if not content:
+        return "[not available]"
+    compact = content.strip()
+    if len(compact) <= limit:
+        return compact
+    return compact[:limit].rstrip() + "\n[truncated]"
+
+
+def list_relative_entries(directory: Path, *, limit: int = 8) -> list[str]:
+    if not directory.exists() or not directory.is_dir():
+        return []
+    entries = sorted(directory.iterdir(), key=lambda item: item.name.lower())
+    return [format_repo_relative_or_absolute(path) for path in entries[:limit]]
+
+
+def list_relative_files(directory: Path, pattern: str, *, limit: int = 8) -> list[str]:
+    if not directory.exists():
+        return []
+    items = sorted(path for path in directory.rglob(pattern) if path.is_file())
+    return [format_repo_relative_or_absolute(path) for path in items[:limit]]
+
+
+def build_coding_tool_outputs(
+    config: RunnerConfig,
+    synthesis_path: Path,
+    synthesis_content: str,
+    *,
+    changed_paths: list[Path] | None = None,
+    turn: int = 1,
+) -> str:
+    changed_paths = changed_paths or []
+    website_files = [
+        config.website_dir / "index.html",
+        config.website_dir / "styles.css",
+        config.website_dir / "app.js",
+        config.website_dir / "server.mjs",
+        config.website_dir / "build-pages.mjs",
+    ]
+    website_sections = []
+    for path in website_files:
+        website_sections.append(
+            f"  - {format_repo_relative_or_absolute(path)}\n"
+            f"    excerpt:\n{excerpt_text(read_file(path), 320)}"
+        )
+
+    nearby_synthesis = list_relative_files(config.synthesis_dir, "*.md", limit=5)
+    knowledge_pages = list_relative_files(config.website_dir / "knowledge", "index.html", limit=5)
+    knowledge_dirs = list_relative_entries(config.website_dir / "knowledge", limit=5)
+
+    changed_sections = []
+    for path in changed_paths[:6]:
+        changed_sections.append(
+            f"  - {format_repo_relative_or_absolute(path)}\n"
+            f"    excerpt:\n{excerpt_text(read_file(path), 320)}"
+        )
+
+    return (
+        f"- read_harness_config:\n"
+        f"  synthesis_root: {format_repo_relative_or_absolute(config.synthesis_dir)}\n"
+        f"  website_root: {format_repo_relative_or_absolute(config.website_dir)}\n"
+        f"  knowledge_pages_root: {format_repo_relative_or_absolute(config.website_dir / 'knowledge')}\n"
+        f"  database_file: {format_repo_relative_or_absolute(config.database_path)}\n"
+        f"- current_input:\n"
+        f"  turn: {turn}\n"
+        f"  synthesis_path: {format_repo_relative_or_absolute(synthesis_path)}\n"
+        f"  synthesis_in_repo: {'yes' if is_relative_to(synthesis_path, REPO_ROOT) else 'no'}\n"
+        f"  synthesis_excerpt:\n{excerpt_text(synthesis_content, 500)}\n"
+        f"- list_repository_directory:\n"
+        f"  nearby_synthesis:\n"
+        + ("\n".join(f"    - {item}" for item in nearby_synthesis) if nearby_synthesis else "    - [none]") + "\n"
+        + f"  knowledge_dirs:\n"
+        + ("\n".join(f"    - {item}" for item in knowledge_dirs) if knowledge_dirs else "    - [none]") + "\n"
+        + f"  generated_pages:\n"
+        + ("\n".join(f"    - {item}" for item in knowledge_pages) if knowledge_pages else "    - [none]") + "\n"
+        + f"- read_repository_files:\n"
+        + "\n".join(website_sections) + "\n"
+        + f"- changed_files_since_last_turn:\n"
+        + ("\n".join(changed_sections) if changed_sections else "  - [none]")
+    )
+
+
+class BaseClient:
+    def generate(self, *, model: str, system_prompt: str, user_message: str, temperature: float) -> str:
+        raise NotImplementedError
+
+
+class DeepSeekClient(BaseClient):
+    def __init__(self, api_key: str, base_url: str = "https://api.deepseek.com") -> None:
+        self._client = OpenAI(api_key=api_key, base_url=base_url)
+
+    def generate(self, *, model: str, system_prompt: str, user_message: str, temperature: float) -> str:
+        response = self._client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+            temperature=temperature,
+        )
+        return response.choices[0].message.content
+
+
+class FixtureClient(BaseClient):
+    def __init__(self, response_file: Path) -> None:
+        self._response_file = response_file.resolve()
+        self._responses: list[str] | None = None
+        self._index = 0
+
+    def generate(self, *, model: str, system_prompt: str, user_message: str, temperature: float) -> str:
+        if self._responses is None:
+            content = read_file(self._response_file)
+            if content is None:
+                raise FileNotFoundError(f"Fixture response not found: {self._response_file}")
+            self._responses = split_fixture_responses(content)
+        if not self._responses:
+            raise FileNotFoundError(f"Fixture response not found: {self._response_file}")
+        if self._index < len(self._responses):
+            response = self._responses[self._index]
+            self._index += 1
+            return response
+        return self._responses[-1]
+
+
+def split_fixture_responses(content: str) -> list[str]:
+    parts = re.split(r"(?m)^=== RESPONSE \d+ ===\s*$", content)
+    responses = [part.strip() for part in parts if part.strip()]
+    return responses or [content]
+
+
+def build_doc_system_prompt(config: RunnerConfig, today: str, tool_outputs: str) -> str:
+    claude_md = read_file(config.doc_agent_dir / "Claude.md")
+    config_yaml = read_file(config.doc_agent_dir / "config.yaml")
+    destination_md = read_file(config.doc_agent_dir / "destination.md")
+    conventions_md = read_file(config.doc_agent_dir / "conventions.md")
+    tools_md = read_file(config.doc_agent_dir / "tools.md")
+    anti_patterns_md = read_file(config.doc_agent_dir / "docs" / "anti-patterns.md")
+    bug_template = read_file(config.doc_agent_dir / "templates" / "bug-note.md")
+
+    return f"""
+    {claude_md}
+
+    RUNTIME CONFIG:
+    {config_yaml}
+
+    DESTINATION CONTRACT:
+    {destination_md}
+
+    AVAILABLE TOOLS:
+    {tools_md}
+
+    TOOL OUTPUTS (Simulated):
+    {tool_outputs}
+
+    CRITICAL RULES (AUTHORITY):
+    {conventions_md}
+
+    ANTI-PATTERNS DATABASE:
+    {anti_patterns_md}
+
+    OUTPUT CONTRACT:
+    - Return exactly one markdown draft and nothing else.
+    - Line 1 of the draft must be `---`.
+    - Frontmatter must be raw markdown frontmatter, not a fenced code block.
+    - Never emit ```yaml, ```yml, or any other markdown fence around the frontmatter.
+    - Do not include startup narration, completion narration, or explanatory prose before the frontmatter.
+
+    TARGET TEMPLATE TO USE:
+    {bug_template}
+    """
+
+
+def build_pr_system_prompt(config: RunnerConfig) -> str:
+    claude_md = read_file(config.pr_agent_dir / "Claude.md") or ""
+    config_yaml = read_file(config.pr_agent_dir / "config.yaml") or ""
+    destination_md = read_file(config.pr_agent_dir / "destination.md") or ""
+    rules_md = read_file(config.pr_agent_dir / "rules.md") or ""
+    tools_md = read_file(config.pr_agent_dir / "tools.md") or ""
+    checklist_md = read_file(config.pr_agent_dir / "checklist.md") or ""
+    review_template_md = read_file(config.pr_agent_dir / "templates" / "review-template.md") or ""
+    changelog_md = read_file(config.pr_agent_dir / "CHANGELOG.md") or ""
+
+    return f"""
+    {config_yaml}
+
+    REVIEW DESTINATION CONTRACT:
+    {destination_md}
+
+    {claude_md}
+
+    STRICT REVIEW RULES:
+    {rules_md}
+
+    AVAILABLE FILE TOOLS:
+    {tools_md}
+
+    OUTPUT FORMAT CHECKLIST:
+    {checklist_md}
+
+    MANDATORY REVIEW OUTPUT TEMPLATE:
+    {review_template_md}
+
+    HARNESS CHANGELOG (REFERENCE ONLY):
+    {changelog_md}
+    """
+
+
+def build_coding_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> str:
+    readme_md = read_file(config.coding_agent_dir / "README.md") or ""
+    config_yaml = read_file(config.coding_agent_dir / "config.yaml") or ""
+    destination_md = read_file(config.coding_agent_dir / "destination.md") or ""
+    conventions_md = read_file(config.coding_agent_dir / "conventions.md") or ""
+    claude_md = read_file(config.coding_agent_dir / "Claude.md") or read_file(config.coding_agent_dir / "AGENT.md") or ""
+    workflow_md = read_file(config.coding_agent_dir / "docs" / "workflow.md") or read_file(config.coding_agent_dir / "WORKFLOW.md") or ""
+    anti_patterns_md = read_file(config.coding_agent_dir / "docs" / "anti-patterns.md") or ""
+    tools_md = read_file(config.coding_agent_dir / "tools.md") or read_file(config.coding_agent_dir / "TOOLS.md") or ""
+    template_md = read_file(config.coding_agent_dir / "templates" / "knowledge-update.md") or read_file(config.coding_agent_dir / "EXAMPLES.md") or ""
+    legacy_style_md = read_file(config.coding_agent_dir / "STYLE.md") or ""
+    legacy_style_rules_md = read_file(config.coding_agent_dir / "STYLE-RULES.md") or ""
+    changelog_md = read_file(config.coding_agent_dir / "CHANGELOG.md") or ""
+
+    return f"""
+    {readme_md}
+
+    RUNTIME CONFIG:
+    {config_yaml}
+
+    DESTINATION CONTRACT:
+    {destination_md}
+
+    TOOL OUTPUTS (Simulated):
+    {tool_outputs}
+
+    EXECUTION BEHAVIOR:
+    {claude_md}
+
+    CRITICAL RULES (AUTHORITY):
+    {conventions_md}
+
+    RUNTIME CONTRACT:
+    - Input is a PR_Agent-accepted synthesis note from workspace/wiki/synthesis.
+    - Add the accepted synthesis to the existing HIVE_WEB website.
+    - Use apps/website/ as the style source; do not create a separate visual style.
+    - Prefer the existing workspace/wiki/synthesis -> MySQL knowledge_items -> apps/website/knowledge pipeline.
+    - Emit file writes with fenced coding_agent_tool JSON blocks only.
+    - Default website target: {format_repo_relative(config.website_dir)}
+
+    WORKFLOW:
+    {workflow_md}
+
+    ANTI-PATTERNS:
+    {anti_patterns_md}
+
+    AVAILABLE FILE TOOLS:
+    {tools_md}
+
+    TARGET TEMPLATE TO USE:
+    {template_md}
+
+    LEGACY STYLE DISCOVERY (REFERENCE):
+    {legacy_style_md}
+
+    LEGACY STYLE RULES (REFERENCE):
+    {legacy_style_rules_md}
+
+    HARNESS CHANGELOG (REFERENCE ONLY):
+    {changelog_md}
+    """
+
+
+def save_text(filepath: Path, content: str) -> None:
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    filepath.write_text(content, encoding="utf-8")
+
+
+def is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def resolve_coding_target_path(path_value: str) -> Path | None:
+    if not path_value.strip():
+        return None
+    candidate = Path(path_value)
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+    else:
+        resolved = (REPO_ROOT / candidate).resolve()
+    if not is_relative_to(resolved, REPO_ROOT):
+        return None
+    return resolved
+
+
+def list_markdown_files(directory: Path) -> list[Path]:
+    if not directory.exists():
+        return []
+    return sorted(path for path in directory.rglob("*.md") if path.is_file())
+
+
+def choose_from_menu(title: str, items: list[Path], root: Path) -> Path | None:
+    if not items:
+        print(f"Khong tim thay file nao trong: {root}")
+        return None
+
+    print(f"\n{title}")
+    for index, item in enumerate(items, start=1):
+        print(f"{index}. {item.relative_to(root)}")
+    print("0. Thoat")
+
+    while True:
+        choice = input("Chon so: ").strip()
+        if choice == "0":
+            return None
+        if choice.isdigit():
+            selected = int(choice)
+            if 1 <= selected <= len(items):
+                return items[selected - 1]
+        print("Lua chon khong hop le. Thu lai.")
+
+
+def extract_questions_section(review_output: str) -> str | None:
+    q_headers = [
+        "## Auditor's Inquiry",
+        "## Technical Interview",
+        "### Technical Interview",
+        "### Auditor's Questions",
+        "## Auditor's Questions",
+    ]
+    q_start = next((review_output.find(header) for header in q_headers if review_output.find(header) != -1), -1)
+    if q_start == -1:
+        return None
+
+    stop_headers = [
+        "## Verdict",
+        "# Verdict",
+        "## Finalized Draft",
+        "## Revised Draft",
+        "## Detailed Findings",
+        "**Action for Author:**",
+    ]
+    end_candidates = [review_output.find(header, q_start) for header in stop_headers]
+    end_candidates = [index for index in end_candidates if index != -1]
+    q_end = min(end_candidates) if end_candidates else len(review_output)
+    return review_output[q_start:q_end].strip()
+
+
+def extract_question_blocks(review_output: str) -> list[str]:
+    section = extract_questions_section(review_output)
+    if not section:
+        return []
+
+    blocks = []
+    matches = list(re.finditer(r"(?m)^\*\*QN: .+?(?=^\*\*QN: |\Z)", section, re.DOTALL))
+    for match in matches:
+        block = match.group(0).strip()
+        if block:
+            blocks.append(block)
+
+    if blocks:
+        return blocks
+
+    qn_matches = list(re.finditer(r"(?m)^\*\*Q\d+:\s*.+?(?=^\*\*Q\d+:\s*|\Z)", section, re.DOTALL))
+    for match in qn_matches:
+        block = match.group(0).strip()
+        if block:
+            blocks.append(block)
+
+    if blocks:
+        return blocks
+
+    return []
+
+
+def extract_pr_agent_tool_calls(review_output: str) -> list[dict[str, object]]:
+    calls: list[dict[str, object]] = []
+    for match in re.finditer(r"(?ms)^```pr_agent_tool\s*\n(.*?)\n```", review_output):
+        raw_payload = match.group(1).strip()
+        try:
+            payload = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            print(f"WARNING: Ignored invalid PR Agent tool JSON: {exc}")
+            continue
+
+        if not isinstance(payload, dict):
+            print("WARNING: Ignored PR Agent tool call because payload is not an object.")
+            continue
+
+        tool = payload.get("tool")
+        if not isinstance(tool, str):
+            print("WARNING: Ignored PR Agent tool call because `tool` is missing.")
+            continue
+
+        calls.append(payload)
+    return calls
+
+
+def extract_coding_agent_tool_calls(agent_output: str) -> tuple[list[dict[str, str]], list[str]]:
+    calls: list[dict[str, str]] = []
+    diagnostics: list[str] = []
+    for match in re.finditer(r"(?ms)^```coding_agent_tool\s*\n(.*?)\n```", agent_output):
+        raw_payload = match.group(1).strip()
+        try:
+            payload = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            message = f"Ignored invalid Coding Agent tool JSON: {exc}. Raw block: {raw_payload[:200]}"
+            print(f"WARNING: {message}")
+            diagnostics.append(message)
+            continue
+
+        if not isinstance(payload, dict):
+            message = f"Ignored Coding Agent tool call because payload is not an object. Raw block: {raw_payload[:200]}"
+            print(f"WARNING: {message}")
+            diagnostics.append(message)
+            continue
+
+        tool = payload.get("tool")
+        path = payload.get("path")
+        content = payload.get("content")
+        if not isinstance(tool, str) or not isinstance(path, str) or not isinstance(content, str):
+            missing_fields = [
+                name for name, value in (("tool", tool), ("path", path), ("content", content))
+                if not isinstance(value, str)
+            ]
+            message = (
+                "Ignored Coding Agent tool call because required field(s) are missing or not strings: "
+                + ", ".join(missing_fields)
+                + f". Raw block: {raw_payload[:200]}"
+            )
+            print(f"WARNING: {message}")
+            diagnostics.append(message)
+            continue
+
+        calls.append({"tool": tool, "path": path, "content": content})
+    return calls, diagnostics
+
+
+def extract_section(review_output: str, headings: list[str], stop_patterns: list[str]) -> str | None:
+    start = -1
+    matched_heading = ""
+    for heading in headings:
+        start = review_output.find(heading)
+        if start != -1:
+            matched_heading = heading
+            break
+    if start == -1:
+        return None
+
+    content_start = start + len(matched_heading)
+    end = len(review_output)
+    for pattern in stop_patterns:
+        index = review_output.find(pattern, content_start)
+        if index != -1 and index < end:
+            end = index
+
+    section = review_output[content_start:end].strip()
+    return section or None
+
+
+def strip_markdown_fence(text: str | None) -> str | None:
+    if not text:
+        return text
+    match = re.match(r"(?s)\A```[^\n]*\s*\n(.*?)\n```\s*\Z", text.strip())
+    if not match:
+        return text
+    return match.group(1).strip()
+
+
+def extract_doc_draft_output(agent_output: str) -> str:
+    end_marker = "<!-- END PR SUMMARY -->"
+    fenced_frontmatter_match = re.search(r"(?ms)^```(?:yaml|yml)\s*\n(---\n.*?\n---)\n```\s*", agent_output)
+    if fenced_frontmatter_match:
+        content = (
+            agent_output[:fenced_frontmatter_match.start()]
+            + fenced_frontmatter_match.group(1)
+            + "\n\n"
+            + agent_output[fenced_frontmatter_match.end():]
+        )
+    else:
+        content = agent_output
+
+    start_match = re.search(r"(?m)^---\s*$", content)
+    if not start_match:
+        return content.strip()
+
+    end_index = content.rfind(end_marker)
+    if end_index != -1 and end_index >= start_match.start():
+        end_index += len(end_marker)
+        return content[start_match.start():end_index].strip()
+
+    return content[start_match.start():].strip()
+
+
+def extract_revised_draft(review_output: str) -> str | None:
+    return strip_markdown_fence(extract_section(
+        review_output,
+        ["## Revised Draft", "## Updated Draft"],
+        ["## Technical Interview", "## Auditor's Inquiry", "## Verdict", "# Verdict", "**Action for Author:**"],
+    ))
+
+
+def extract_finalized_draft(review_output: str) -> str | None:
+    finalized = strip_markdown_fence(extract_section(
+        review_output,
+        ["## Finalized Draft"],
+        ["## Technical Interview", "## Auditor's Inquiry", "## Verdict", "# Verdict", "### Summary", "**Action for Author:**"],
+    ))
+    if finalized:
+        return finalized
+
+    yaml_block = re.search(r"(?s)\n---\n.*", review_output)
+    if yaml_block:
+        return yaml_block.group(0).strip()
+    return None
+
+
+def extract_frontmatter_author(text: str | None) -> str | None:
+    if not text:
+        return None
+    match = re.search(r"(?mi)^author:\s*(.+?)\s*$", text)
+    if not match:
+        return None
+    value = match.group(1).strip().strip('"').strip("'")
+    return value or None
+
+
+def extract_frontmatter_block(text: str) -> tuple[str | None, str]:
+    match = re.match(r"(?s)\A---\n(.*?)\n---\n?", text)
+    if match:
+        return match.group(1), text[match.end():]
+
+    fenced_match = re.match(r"(?s)\A```(?:yaml|yml)\s*\n(.*?)\n```\n?", text)
+    if not fenced_match:
+        return None, text
+
+    fenced_content = fenced_match.group(1)
+    fenced_frontmatter = re.match(r"(?s)\A---\n(.*?)\n---\n?", fenced_content)
+    if not fenced_frontmatter:
+        return None, text
+    return fenced_frontmatter.group(1), text[fenced_match.end():]
+
+
+def normalize_synthesis_frontmatter(text: str) -> str:
+    frontmatter, body = extract_frontmatter_block(text)
+    if frontmatter is None:
+        return text
+    return f"---\n{frontmatter.strip()}\n---\n\n{body.lstrip()}"
+
+
+def upsert_frontmatter_field(text: str, field: str, value: str) -> str:
+    frontmatter, body = extract_frontmatter_block(text)
+    if frontmatter is None:
+        return f"---\n{field}: {value}\n---\n\n{body.lstrip()}"
+
+    pattern = re.compile(rf"(?mi)^{re.escape(field)}:\s*.*$")
+    if pattern.search(frontmatter):
+        updated_frontmatter = pattern.sub(f"{field}: {value}", frontmatter)
+    else:
+        updated_frontmatter = f"{frontmatter}\n{field}: {value}".strip()
+    return f"---\n{updated_frontmatter}\n---\n{body}"
+
+
+def extract_answer_authors(text: str | None) -> set[str]:
+    if not text:
+        return set()
+
+    authors: set[str] = set()
+
+    # Direct author declarations anywhere in the question file are valid evidence.
+    direct_matches = re.findall(r"(?mi)^(?:author|author name)\s*:\s*(.+?)\s*$", text)
+    for value in direct_matches:
+        cleaned = value.strip().strip('"').strip("'")
+        if cleaned:
+            authors.add(cleaned)
+
+    # Only accept open author questions that ask for the exact name.
+    author_answer_matches = re.findall(
+        r"(?ms)\*\*(?:QN|Q\d+):\s*What exact human name should populate the `author` field\?\*\*\s*\n\*\*Answer:\*\*\s*(.+?)(?:\s*\n\*\*(?:Reasoning|QN|Q\d+):|\s*\Z)",
+        text,
+    )
+    for value in author_answer_matches:
+        cleaned = value.strip().strip('"').strip("'")
+        if cleaned and cleaned.lower() not in {
+            "yes",
+            "no",
+            "[yes/no]",
+            "[fill in the missing fact only]",
+            "[answer]",
+        }:
+            authors.add(cleaned)
+
+    author_yes_matches = re.findall(
+        r"(?ms)\*\*(?:QN|Q\d+):\s*Is the `author` field correctly set to `([^`]+)`\? \(Yes/No\)\*\*\s*\n\*\*Answer:\*\*\s*Yes\b",
+        text,
+    )
+    for value in author_yes_matches:
+        cleaned = value.strip().strip('"').strip("'")
+        if cleaned:
+            authors.add(cleaned)
+
+    # Allow explicit answer lines in the author's answer section.
+    author_answers_section = extract_section(text, ["## Author's Answers"], ["---"]) or ""
+    section_matches = re.findall(r"(?mi)^(?:author|author name)\s*:\s*(.+?)\s*$", author_answers_section)
+    for value in section_matches:
+        cleaned = value.strip().strip('"').strip("'")
+        if cleaned:
+            authors.add(cleaned)
+    return authors
+
+
+def extract_answered_status(text: str | None) -> str | None:
+    if not text:
+        return None
+
+    direct_matches = re.findall(r"(?mi)^status\s*:\s*(.+?)\s*$", text)
+    for value in direct_matches:
+        cleaned = value.strip().strip('"').strip("'")
+        if cleaned:
+            return cleaned
+
+    status_yes_match = re.search(
+        r"(?ms)\*\*(?:QN|Q\d+):\s*Is the `status` field set to `review`\? \(Yes/No\)\*\*\s*\n\*\*Answer:\*\*\s*Yes\b",
+        text,
+    )
+    if status_yes_match:
+        return "review"
+    return None
+
+
+def is_placeholder_answer(value: str) -> bool:
+    normalized = value.strip().strip('"').strip("'").lower()
+    return normalized in {
+        "",
+        "[yes/no]",
+        "[answer]",
+        "[fill in the missing fact only]",
+        "[provide technical justification here only if you answered no]",
+        "[provide justification]",
+    }
+
+
+def extract_answered_interview_items(text: str | None) -> list[dict[str, str]]:
+    if not text:
+        return []
+
+    items: list[dict[str, str]] = []
+    block_pattern = re.compile(
+        r"(?ms)^\*\*(?:QN|Q\d+):\s*(.+?)\*\*\s*\n(.*?)(?=^\*\*(?:QN|Q\d+):|\n## |\Z)"
+    )
+    for match in block_pattern.finditer(text):
+        question = " ".join(match.group(1).strip().split())
+        body = match.group(2)
+        answer_match = re.search(r"(?mi)^\*\*Answer:\*\*\s*(.+?)\s*$", body)
+        if not answer_match:
+            continue
+
+        answer = answer_match.group(1).strip()
+        if is_placeholder_answer(answer):
+            continue
+
+        item = {
+            "question": question,
+            "answer": answer,
+        }
+        reasoning_match = re.search(r"(?mi)^\*\*Reasoning.*?:\*\*\s*(.+?)\s*$", body)
+        if reasoning_match:
+            reasoning = reasoning_match.group(1).strip()
+            if not is_placeholder_answer(reasoning):
+                item["reasoning"] = reasoning
+        items.append(item)
+    return items
+
+
+def looks_like_question_file(text: str | None) -> bool:
+    if not text:
+        return False
+
+    markers = [
+        "# Technical Interview:",
+        "## Auditor's Questions",
+        "## Author's Answers",
+        "Once complete, request another `/review`",
+    ]
+    return any(marker in text for marker in markers)
+
+
+def looks_like_agent_meta_response(text: str | None) -> bool:
+    if not text:
+        return False
+
+    normalized = text.strip().lower()
+    prefixes = [
+        "i need to read",
+        "let me request",
+        "i'll read",
+        "actually, i need",
+        "i cannot complete",
+    ]
+    return any(normalized.startswith(prefix) for prefix in prefixes)
+
+
+def looks_like_markdown_draft(text: str | None) -> bool:
+    if not text:
+        return False
+
+    body = remove_interview_evidence_section(text).strip()
+    if not body:
+        return False
+
+    frontmatter, frontmatter_body = extract_frontmatter_block(body)
+    if frontmatter is not None:
+        body = frontmatter_body.strip()
+
+    return bool(re.search(r"(?m)^#\s+\S", body))
+
+
+def normalize_question_text(value: str) -> str:
+    text = re.sub(r"\s+", " ", value).strip().lower()
+    text = re.sub(r"\s*\(yes/no\)\s*$", "", text)
+    text = re.sub(r"\s*\(open question\)\s*$", "", text)
+    text = text.rstrip("?")
+    return text.strip(" *")
+
+
+def extract_question_text_from_block(block: str) -> str | None:
+    match = re.search(r"(?ms)^\*\*(?:QN|Q\d+):\s*(.+?)\*\*", block.strip())
+    if not match:
+        return None
+    return match.group(1).strip()
+
+
+def filter_answered_question_blocks(question_blocks: list[str], interview_text: str | None) -> list[str]:
+    answered_questions = {
+        normalize_question_text(item["question"])
+        for item in extract_answered_interview_items(interview_text)
+    }
+    if not answered_questions:
+        return question_blocks
+
+    filtered_blocks = []
+    for block in question_blocks:
+        question_text = extract_question_text_from_block(block)
+        if question_text and normalize_question_text(question_text) in answered_questions:
+            continue
+        filtered_blocks.append(block)
+    return filtered_blocks
+
+
+def unresolved_placeholder_lines(text: str | None) -> list[tuple[int, str]]:
+    if not text:
+        return []
+
+    text = remove_interview_evidence_section(text)
+    items: list[tuple[int, str]] = []
+    for index, line in enumerate(text.splitlines(), start=1):
+        if NEEDS_COMPLETION not in line:
+            continue
+        items.append((index, line.strip()))
+    return items
+
+
+def remove_interview_evidence_section(text: str) -> str:
+    pattern = re.compile(
+        rf"(?ms)\n{{0,2}}{re.escape(INTERVIEW_EVIDENCE_HEADING)}\n.*?(?=\n## |\Z)"
+    )
+    return pattern.sub("", text).rstrip()
+
+
+def sync_interview_evidence_into_draft(draft_text: str, interview_text: str | None) -> tuple[str, list[str]]:
+    answered_items = extract_answered_interview_items(interview_text)
+    if not answered_items:
+        return draft_text, []
+
+    body = remove_interview_evidence_section(draft_text)
+    lines = [
+        INTERVIEW_EVIDENCE_HEADING,
+        "",
+        "The following answers were supplied by the human author in `question_draft` and are available as PR review evidence.",
+        "Do not ask these same questions again unless the answer is internally inconsistent with the draft.",
+        "",
+    ]
+    for index, item in enumerate(answered_items, start=1):
+        lines.extend(
+            [
+                f"### Answered Question {index}",
+                f"- **Question:** {item['question']}",
+                f"- **Answer:** {item['answer']}",
+            ]
+        )
+        if "reasoning" in item:
+            lines.append(f"- **Reasoning:** {item['reasoning']}")
+        lines.append("")
+
+    synced = f"{body}\n\n{chr(10).join(lines).rstrip()}\n"
+    if synced == draft_text:
+        return draft_text, []
+    return synced, [f"interview_evidence={len(answered_items)}"]
+
+
+def sync_question_answers_into_draft(draft_text: str, interview_text: str | None) -> tuple[str, list[str]]:
+    if not interview_text:
+        return draft_text, []
+
+    updated_text = draft_text
+    changes: list[str] = []
+
+    current_author = extract_frontmatter_author(updated_text)
+    answered_authors = extract_answer_authors(interview_text)
+    if answered_authors:
+        author_value = sorted(answered_authors)[0]
+        if current_author != author_value:
+            updated_text = upsert_frontmatter_field(updated_text, "author", author_value)
+            changes.append(f"author={author_value}")
+
+    current_status_match = re.search(r"(?mi)^status:\s*(.+?)\s*$", updated_text)
+    current_status = current_status_match.group(1).strip() if current_status_match else None
+    answered_status = extract_answered_status(interview_text)
+    if answered_status and current_status != answered_status:
+        updated_text = upsert_frontmatter_field(updated_text, "status", answered_status)
+        changes.append(f"status={answered_status}")
+
+    updated_text, evidence_changes = sync_interview_evidence_into_draft(updated_text, interview_text)
+    changes.extend(evidence_changes)
+
+    return updated_text, changes
+
+
+def validate_candidate_author(candidate_text: str, draft_text: str, interview_text: str | None) -> tuple[bool, str | None]:
+    candidate_author = extract_frontmatter_author(candidate_text)
+    if not candidate_author:
+        return True, None
+
+    allowed_authors = set()
+    current_author = extract_frontmatter_author(draft_text)
+    if current_author:
+        allowed_authors.add(current_author)
+    allowed_authors.update(extract_answer_authors(interview_text))
+
+    if candidate_author in allowed_authors:
+        return True, None
+
+    if not allowed_authors:
+        return False, candidate_author
+
+    return False, candidate_author
+
+
+def validate_candidate_draft(candidate_text: str, draft_text: str, interview_text: str | None) -> tuple[bool, str]:
+    if looks_like_question_file(candidate_text):
+        return False, "content looks like a question_draft interview file"
+    if looks_like_agent_meta_response(candidate_text):
+        return False, "content is an agent meta-response, not a draft"
+    if not looks_like_markdown_draft(candidate_text):
+        return False, "content does not look like a complete markdown draft"
+
+    is_valid_author, bad_author = validate_candidate_author(candidate_text, draft_text, interview_text)
+    if not is_valid_author:
+        return False, f"author '{bad_author}' is not supported by draft/question evidence"
+
+    return True, ""
+
+
+def render_question_file(config: RunnerConfig, draft_path: Path, question_blocks: list[str]) -> str:
+    template_path = config.pr_agent_dir / "templates" / "questions-template.md"
+    template = read_file(template_path)
+    joined_blocks = "\n\n".join(question_blocks).strip()
+    if not template:
+        return (
+            f"# Technical Interview: {draft_path.name}\n\n"
+            "## Auditor's Questions\n"
+            f"{joined_blocks}\n\n"
+            "## Author's Answers\n"
+            "*Fill in your answers under each question.*\n"
+        )
+
+    rendered = template.replace("[Draft Name]", draft_path.name)
+    rendered = rendered.replace(
+        "[QUESTION_BLOCKS]",
+        joined_blocks
+        or "**QN: [No extracted question. Review the report and add the missing blocking question.] (Yes/No)**\n**Answer:** [Yes/No]\n**Reasoning (Required if No):** [Provide justification]",
+    )
+    return rendered
+
+
+def finalize_pass_output(review_output: str) -> str:
+    if "---" not in review_output:
+        return review_output.strip()
+    return review_output.split("---")[-1].strip()
+
+
+def build_draft_filename(raw_note_path: Path, today: str) -> str:
+    raw_stem = raw_note_path.stem
+    if raw_stem.startswith(f"{today}-"):
+        return f"{raw_stem}.md"
+    return f"{today}-{raw_stem}.md"
+
+
+def find_question_file(config: RunnerConfig, draft_path: Path) -> Path | None:
+    candidates = [
+        config.questions_dir / f"{draft_path.stem}-questions.md",
+        config.questions_dir / draft_path.name.replace(".md", "-questions.md"),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.resolve()
+    return None
+
+
+def question_output_path(config: RunnerConfig, draft_path: Path) -> Path:
+    return config.questions_dir / f"{draft_path.stem}-questions.md"
+
+
+def _split_text_lines(text: str) -> tuple[list[str], bool]:
+    has_trailing_newline = text.endswith("\n")
+    lines = text.split("\n")
+    if has_trailing_newline:
+        lines = lines[:-1]
+    return lines, has_trailing_newline
+
+
+def _join_text_lines(lines: list[str], has_trailing_newline: bool) -> str:
+    body = "\n".join(lines)
+    if has_trailing_newline:
+        return body + "\n"
+    return body
+
+
+def apply_draft_line_edits(draft_text: str, edits: object) -> tuple[str | None, str]:
+    if not isinstance(edits, list) or not edits:
+        return None, "edits must be a non-empty array"
+
+    lines, has_trailing_newline = _split_text_lines(draft_text)
+    updated_lines = lines[:]
+
+    for index, edit in enumerate(edits, start=1):
+        if not isinstance(edit, dict):
+            return None, f"edit #{index} is not an object"
+
+        action = edit.get("action")
+        if action not in {"replace_lines", "delete_lines", "insert_before_line", "insert_after_line"}:
+            return None, f"edit #{index} has unsupported action '{action}'"
+
+        expected = edit.get("expected")
+        if expected is not None and not isinstance(expected, str):
+            return None, f"edit #{index} has non-string expected value"
+
+        if action in {"replace_lines", "delete_lines"}:
+            start_line = edit.get("start_line")
+            end_line = edit.get("end_line")
+            if not isinstance(start_line, int) or not isinstance(end_line, int):
+                return None, f"edit #{index} requires integer start_line and end_line"
+            if start_line < 1 or end_line < start_line or end_line > len(updated_lines):
+                return None, f"edit #{index} references invalid line range {start_line}-{end_line}"
+
+            current_text = "\n".join(updated_lines[start_line - 1:end_line])
+            if expected is not None and current_text != expected:
+                return None, f"edit #{index} expected text did not match lines {start_line}-{end_line}"
+
+            if action == "replace_lines":
+                content = edit.get("content")
+                if not isinstance(content, str):
+                    return None, f"edit #{index} requires string content"
+                replacement_lines, _ = _split_text_lines(content)
+                updated_lines[start_line - 1:end_line] = replacement_lines
+            else:
+                del updated_lines[start_line - 1:end_line]
+            continue
+
+        line = edit.get("line")
+        content = edit.get("content")
+        if not isinstance(line, int):
+            return None, f"edit #{index} requires integer line"
+        if not isinstance(content, str):
+            return None, f"edit #{index} requires string content"
+        if line < 1 or line > len(updated_lines):
+            return None, f"edit #{index} references invalid line {line}"
+
+        current_line = updated_lines[line - 1]
+        if expected is not None and current_line != expected:
+            return None, f"edit #{index} expected text did not match line {line}"
+
+        insert_lines, _ = _split_text_lines(content)
+        insert_at = line - 1 if action == "insert_before_line" else line
+        updated_lines[insert_at:insert_at] = insert_lines
+
+    return _join_text_lines(updated_lines, has_trailing_newline), ""
+
+
+def execute_coding_agent_tool_calls(
+    tool_calls: list[dict[str, str]],
+    *,
+    write_output: bool,
+) -> list[Path]:
+    written_paths: list[Path] = []
+    for call in tool_calls:
+        tool = call["tool"]
+        if tool != "write_file":
+            print(f"WARNING: Ignored unknown Coding Agent tool: {tool}")
+            continue
+
+        target_path = resolve_coding_target_path(call["path"])
+        if target_path is None:
+            print(f"WARNING: Refused write_file outside repo: {call['path']}")
+            continue
+
+        if write_output:
+            save_text(target_path, call["content"])
+            print(f"-> Coding Agent wrote: {target_path}")
+        written_paths.append(target_path)
+    return written_paths
+
+
+def format_repo_relative_or_absolute(path: Path) -> str:
+    try:
+        return format_repo_relative(path)
+    except ValueError:
+        return str(path)
+
+
+def verify_coding_agent_outputs(paths: list[Path]) -> list[str]:
+    checks: list[str] = []
+    for path in paths:
+        if path.exists():
+            checks.append(f"PASS exists: {format_repo_relative_or_absolute(path)}")
+            content = read_file(path)
+            if content is not None:
+                checks.append(f"PASS readable: {format_repo_relative_or_absolute(path)} ({len(content)} chars)")
+            else:
+                checks.append(f"FAIL unreadable: {format_repo_relative_or_absolute(path)}")
+        else:
+            checks.append(f"FAIL missing: {format_repo_relative_or_absolute(path)}")
+    return checks
+
+
+def render_coding_agent_report(
+    synthesis_path: Path,
+    *,
+    changed_paths: list[Path],
+    verification_checks: list[str],
+    auto_published_page: Path | None,
+    used_fallback: bool,
+    diagnostics: list[str] | None = None,
+) -> str:
+    changed_lines = "\n".join(f"- {format_repo_relative_or_absolute(path)}" for path in changed_paths) or "- [No files changed]"
+    verification_lines = "\n".join(f"- {check}" for check in verification_checks) or "- [No verification checks recorded]"
+    diagnostic_lines = "\n".join(f"- {entry}" for entry in (diagnostics or [])) or "- [No diagnostics recorded]"
+    result = "COMPLETE" if verification_checks and all(not check.startswith("FAIL") for check in verification_checks) else "PARTIAL"
+    publish_line = format_repo_relative_or_absolute(auto_published_page) if auto_published_page else "[none]"
+
+    return (
+        "# Coding Agent Execution Report\n\n"
+        f"## Input\n\n"
+        f"- Synthesis: {format_repo_relative_or_absolute(synthesis_path)}\n"
+        f"- Used fallback publish path: {'yes' if used_fallback else 'no'}\n"
+        f"- Auto-published page: {publish_line}\n\n"
+        f"## Changed Files\n\n"
+        f"{changed_lines}\n\n"
+        f"## Verification\n\n"
+        f"{verification_lines}\n\n"
+        f"## Diagnostics\n\n"
+        f"{diagnostic_lines}\n\n"
+        f"## Result\n\n"
+        f"- Status: {result}\n"
+    )
+
+
+def coding_agent_report_path(config: RunnerConfig, synthesis_path: Path) -> Path:
+    return config.reports_dir / f"coding_report_{synthesis_path.name}"
+
+
+def coding_agent_state_path(config: RunnerConfig, synthesis_path: Path) -> Path:
+    return config.reports_dir / f"_coding_agent_state_{synthesis_path.stem}.json"
+
+
+def write_coding_agent_state(state_path: Path, payload: dict[str, object]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        json.dumps(payload, ensure_ascii=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def delete_coding_agent_state(state_path: Path) -> None:
+    try:
+        state_path.unlink()
+    except FileNotFoundError:
+        return
+
+
+def parse_coding_agent_status(agent_output: str) -> str | None:
+    match = re.search(r"(?mi)^\s*STATUS:\s*(COMPLETE|CONTINUE)\s*$", agent_output)
+    if match:
+        return match.group(1).upper()
+    return None
+
+
+def summarize_coding_turn(
+    turn: int,
+    *,
+    tool_calls: list[dict[str, str]],
+    written_paths: list[Path],
+    verification_checks: list[str],
+    auto_published_page: Path | None,
+) -> str:
+    tool_lines = "\n".join(
+        f"- write_file {call['path']} ({len(call['content'])} chars)" for call in tool_calls
+    ) or "- [No tool calls]"
+    write_lines = "\n".join(f"- {format_repo_relative_or_absolute(path)}" for path in written_paths) or "- [No files written]"
+    verification_lines = "\n".join(f"- {check}" for check in verification_checks) or "- [No verification checks]"
+    publish_line = format_repo_relative_or_absolute(auto_published_page) if auto_published_page else "[none]"
+    return (
+        f"## Turn {turn} Observation\n"
+        f"Tool calls:\n{tool_lines}\n"
+        f"Applied writes:\n{write_lines}\n"
+        f"Auto-published page: {publish_line}\n"
+        f"Verification:\n{verification_lines}\n"
+    )
+
+
+def coding_agent_observation_paths(config: RunnerConfig, synthesis_path: Path) -> list[Path]:
+    paths = [
+        synthesis_path,
+        config.website_dir / "index.html",
+        config.website_dir / "styles.css",
+        config.website_dir / "app.js",
+        config.website_dir / "server.mjs",
+        config.website_dir / "build-pages.mjs",
+    ]
+    knowledge_root = config.website_dir / "knowledge"
+    if knowledge_root.exists():
+        for path in sorted(knowledge_root.rglob("index.html"))[:5]:
+            paths.append(path)
+    return paths
+
+
+def parse_synthesis_frontmatter(text: str) -> tuple[dict[str, object], str]:
+    raw, body = extract_frontmatter_block(text)
+    if raw is None:
+        return {}, text
+
+    data: dict[str, object] = {}
+    current_key = ""
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        if line.startswith("  - ") and current_key:
+            current_value = data.setdefault(current_key, [])
+            if isinstance(current_value, list):
+                current_value.append(line[4:].strip().strip('"').strip("'"))
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+        current_key = key
+        if not value:
+            data[key] = []
+        elif value.startswith("[") and value.endswith("]"):
+            data[key] = [item.strip().strip('"').strip("'") for item in value[1:-1].split(",") if item.strip()]
+        else:
+            data[key] = value.strip('"').strip("'")
+    return data, body.strip()
+
+
+def slugify(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return slug or "untitled"
+
+
+def first_heading(body: str, fallback: str) -> str:
+    match = re.search(r"(?m)^#\s+(.+?)\s*$", body)
+    return match.group(1).strip() if match else fallback
+
+
+def first_summary(body: str) -> str:
+    in_code = False
+    for line in body.splitlines():
+        clean = line.strip()
+        if clean.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not clean or clean.startswith("#") or clean.startswith("-") or clean.startswith("<!--"):
+            continue
+        if clean.startswith("> [!"):
+            continue
+        if clean.startswith(">"):
+            clean = clean.lstrip(">").strip()
+        if len(clean) > 24:
+            return re.sub(r"[*`]", "", clean)[:240]
+    return ""
+
+
+def sync_synthesis_file_to_db(config: RunnerConfig, synthesis_path: Path, content: str) -> str:
+    data, body = parse_synthesis_frontmatter(content)
+    title = str(data.get("name") or first_heading(body, synthesis_path.stem))
+    tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+    source_path = format_repo_relative_or_absolute(synthesis_path)
+    updated_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+    with mysql.connector.connect(**mysql_connection_config()) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                insert into knowledge_items
+                  (slug, title, type, project, chip, status, tags_json, summary, body, source_path, updated_at)
+                values (%s, %s, %s, %s, %s, %s, cast(%s as json), %s, %s, %s, %s)
+                on duplicate key update
+                  slug = values(slug),
+                  title = values(title),
+                  type = values(type),
+                  project = values(project),
+                  chip = values(chip),
+                  status = values(status),
+                  tags_json = values(tags_json),
+                  summary = values(summary),
+                  body = values(body),
+                  updated_at = values(updated_at)
+                """,
+                (
+                    slugify(title),
+                    title,
+                    str(data.get("type") or "note"),
+                    str(data.get("project") or ""),
+                    str(data.get("chip") or ""),
+                    str(data.get("status") or "draft"),
+                    json.dumps(tags),
+                    first_summary(body),
+                    body,
+                    source_path,
+                    updated_at,
+                ),
+            )
+        connection.commit()
+    return slugify(title)
+
+
+def build_knowledge_pages(config: RunnerConfig) -> bool:
+    build_script = config.website_dir / "build-pages.mjs"
+    if not build_script.exists():
+        print(f"WARNING: Website build script not found: {build_script}")
+        return False
+
+    result = subprocess.run(
+        ["node", str(build_script)],
+        cwd=config.website_dir.parent,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.stdout.strip():
+        print(result.stdout.strip())
+    if result.returncode != 0:
+        print(f"WARNING: Website build failed: {result.stderr.strip()}")
+        return False
+    return True
+
+
+def fallback_publish_synthesis_to_website(config: RunnerConfig, synthesis_path: Path, synthesis_content: str, write_output: bool) -> Path | None:
+    if not is_relative_to(synthesis_path, config.synthesis_dir):
+        return None
+
+    clean_content = normalize_synthesis_frontmatter(remove_interview_evidence_section(synthesis_content))
+    if clean_content != synthesis_content and write_output:
+        save_text(synthesis_path, clean_content)
+
+    slug = sync_synthesis_file_to_db(config, synthesis_path, clean_content)
+    if write_output and not build_knowledge_pages(config):
+        return None
+
+    page_path = config.website_dir / "knowledge" / slug / "index.html"
+    return page_path if page_path.exists() else None
+
+
+def execute_pr_agent_tool_calls(
+    tool_calls: list[dict[str, object]],
+    *,
+    draft_path: Path,
+    config: RunnerConfig,
+    draft_content: str,
+    interview_content: str | None,
+    write_output: bool,
+) -> tuple[bool, str]:
+    if not tool_calls:
+        return False, draft_content
+
+    updated_draft_content = draft_content
+    for call in tool_calls:
+        tool = call["tool"]
+
+        if tool == "write_current_draft":
+            content = call.get("content")
+            if not isinstance(content, str):
+                print("WARNING: Ignored write_current_draft because `content` is missing or not a string.")
+                continue
+            is_valid, reason = validate_candidate_draft(content, updated_draft_content, interview_content)
+            if not is_valid:
+                print(f"WARNING: Refused write_current_draft because {reason}.")
+                continue
+            if write_output:
+                save_text(draft_path, content)
+                print(f"-> Tool write_current_draft updated: {draft_path}")
+            updated_draft_content = content
+            continue
+
+        if tool == "patch_current_draft":
+            edited_draft, reason = apply_draft_line_edits(updated_draft_content, call.get("edits"))
+            if edited_draft is None:
+                print(f"WARNING: Refused patch_current_draft because {reason}.")
+                continue
+            is_valid, reason = validate_candidate_draft(edited_draft, updated_draft_content, interview_content)
+            if not is_valid:
+                print(f"WARNING: Refused patch_current_draft because {reason}.")
+                continue
+            if write_output:
+                save_text(draft_path, edited_draft)
+                print(f"-> Tool patch_current_draft updated: {draft_path}")
+            updated_draft_content = edited_draft
+            continue
+
+        if tool == "write_question_file":
+            content = call.get("content")
+            if not isinstance(content, str):
+                print("WARNING: Ignored write_question_file because `content` is missing or not a string.")
+                continue
+            if write_output:
+                target_path = question_output_path(config, draft_path)
+                existed = target_path.exists()
+                save_text(target_path, content)
+                action = "Overwrote" if existed else "Created"
+                print(f"-> Tool write_question_file {action.lower()} question file at: {target_path}")
+            continue
+
+        if tool == "write_finalized_note":
+            content = call.get("content")
+            if not isinstance(content, str):
+                print("WARNING: Ignored write_finalized_note because `content` is missing or not a string.")
+                continue
+            unresolved_placeholders = unresolved_placeholder_lines(content)
+            if unresolved_placeholders:
+                print(
+                    f"WARNING: Refused write_finalized_note because content still has {len(unresolved_placeholders)} unresolved placeholder(s)."
+                )
+                continue
+            is_valid, bad_author = validate_candidate_author(content, updated_draft_content, interview_content)
+            if not is_valid:
+                print(f"WARNING: Refused write_finalized_note because author '{bad_author}' is not supported by draft/question evidence.")
+                continue
+            if write_output:
+                final_path = config.synthesis_dir / draft_path.name
+                save_text(final_path, content)
+                print(f"-> Tool write_finalized_note saved finalized content to: {final_path}")
+            continue
+
+        print(f"WARNING: Ignored unknown PR Agent tool: {tool}")
+
+    return True, updated_draft_content
+
+
+def run_doc_agent(
+    raw_note_path: Path,
+    *,
+    client: BaseClient,
+    config: RunnerConfig,
+    today: str,
+    write_output: bool = True,
+) -> str | None:
+    raw_note_path = raw_note_path.resolve()
+    raw_content = read_file(raw_note_path)
+    if not raw_content:
+        print(f"ERROR: File not found: {raw_note_path}")
+        return None
+
+    print(f"--- Running Doc_Agent on: {raw_note_path} ---")
+    tool_outputs = build_doc_tool_outputs(config, raw_note_path, raw_content, today)
+    system_prompt = build_doc_system_prompt(config, today, tool_outputs)
+    print(f"Doc_Agent: Processing... (Date: {today})")
+
+    draft_output = client.generate(
+        model="deepseek-chat",
+        system_prompt=system_prompt,
+        user_message=(
+            "Please process the following raw note according to your workflow "
+            "and output the final draft only. The response must start with `---` on line 1. "
+            "Do not wrap frontmatter in ```yaml fences and do not include any narration before the draft:\n\n"
+            f"{raw_content}"
+        ),
+        temperature=0.1,
+    )
+    clean_draft_output = extract_doc_draft_output(draft_output)
+
+    if write_output:
+        target_filename = build_draft_filename(raw_note_path, today)
+        target_path = config.drafts_dir / target_filename
+        save_text(target_path, clean_draft_output)
+        print("Draft generation complete.")
+        print(f"-> Saved to: {target_path}")
+
+    return clean_draft_output
+
+
+def run_pr_agent(
+    draft_path: Path,
+    *,
+    client: BaseClient,
+    config: RunnerConfig,
+    write_output: bool = True,
+) -> str | None:
+    draft_path = draft_path.resolve()
+    draft_content = read_file(draft_path)
+    if not draft_content:
+        print(f"ERROR: Draft file not found: {draft_path}")
+        return None
+
+    print(f"--- Running PR_Agent on: {draft_path} ---")
+    q_path = find_question_file(config, draft_path)
+    interview_content = read_file(q_path) if q_path else None
+    if interview_content:
+        print(f"Found existing interview answers at: {q_path}")
+        synced_draft, changes = sync_question_answers_into_draft(draft_content, interview_content)
+        if changes and write_output:
+            save_text(draft_path, synced_draft)
+            draft_content = synced_draft
+            print(f"-> Synced draft from question answers: {', '.join(changes)}")
+        elif changes:
+            draft_content = synced_draft
+
+    user_message = f"Please audit this draft submission:\n\n{draft_content}"
+    if interview_content:
+        user_message += (
+            "\n\n--- PREVIOUS INTERVIEW ANSWERS ---\n"
+            f"{interview_content}\n\n"
+            "Note: If these answers satisfy your requirements, integrate them "
+            "into the draft and upgrade the verdict to PASS."
+        )
+
+    print("PR_Agent: Auditing...")
+    review_output = client.generate(
+        model="deepseek-chat",
+        system_prompt=build_pr_system_prompt(config),
+        user_message=user_message,
+        temperature=0.0,
+    )
+
+    report_filename = f"review_report_{draft_path.name}"
+    report_path = config.reports_dir / report_filename
+    if write_output:
+        save_text(report_path, review_output)
+        print(f"Audit complete. Report saved to: {report_path}")
+
+    tool_calls = extract_pr_agent_tool_calls(review_output)
+    tools_executed, draft_content = execute_pr_agent_tool_calls(
+        tool_calls,
+        draft_path=draft_path,
+        config=config,
+        draft_content=draft_content,
+        interview_content=interview_content,
+        write_output=write_output,
+    )
+    if tools_executed:
+        return review_output
+
+    revised_draft = extract_revised_draft(review_output)
+    revised_draft_applied = False
+    if revised_draft and write_output:
+        is_valid, reason = validate_candidate_draft(revised_draft, draft_content, interview_content)
+        if is_valid:
+            save_text(draft_path, revised_draft)
+            draft_content = revised_draft
+            revised_draft_applied = True
+            print(f"-> Updated draft with integrated answers: {draft_path}")
+        else:
+            print(f"WARNING: Refused revised draft because {reason}.")
+
+    if ("**Verdict:** CLARIFY" in review_output or "**Verdict:** FAIL" in review_output) and write_output:
+        question_blocks = extract_question_blocks(review_output)
+        question_blocks = filter_answered_question_blocks(question_blocks, interview_content)
+        if question_blocks:
+            new_q_path = question_output_path(config, draft_path)
+            question_file = render_question_file(config, draft_path, question_blocks)
+            existed = new_q_path.exists()
+            save_text(new_q_path, question_file)
+            action = "Overwrote" if existed else "Created"
+            print(f"-> {action} question file at: {new_q_path}")
+        elif revised_draft_applied and not unresolved_placeholder_lines(draft_content):
+            final_path = config.synthesis_dir / draft_path.name
+            save_text(final_path, remove_interview_evidence_section(draft_content))
+            print(f"-> CLARIFY had no new questions; saved integrated draft to: {final_path}")
+        else:
+            print("WARNING: Verdict requires author follow-up but returned no question blocks; skipped question file update.")
+
+    if "**Verdict:** PASS" in review_output:
+        print("PASS. PR Agent has finalized the draft.")
+        if write_output:
+            finalized_draft = extract_finalized_draft(review_output)
+            if not finalized_draft:
+                finalized_draft = read_file(draft_path) or draft_content
+            else:
+                is_valid, bad_author = validate_candidate_author(finalized_draft, draft_content, interview_content)
+                if not is_valid:
+                    print(f"WARNING: Refused finalized draft because author '{bad_author}' is not supported by draft/question evidence.")
+                    finalized_draft = read_file(draft_path) or draft_content
+            unresolved_placeholders = unresolved_placeholder_lines(finalized_draft)
+            if unresolved_placeholders:
+                print(
+                    f"WARNING: Refused PASS output because finalized draft still has {len(unresolved_placeholders)} unresolved placeholder(s)."
+                )
+                return review_output
+            final_path = config.synthesis_dir / draft_path.name
+            save_text(final_path, remove_interview_evidence_section(finalized_draft))
+            print(f"-> Saved finalized content to: {final_path}")
+
+    return review_output
+
+
+def run_coding_agent(
+    synthesis_path: Path,
+    *,
+    client: BaseClient,
+    config: RunnerConfig,
+    write_output: bool = True,
+) -> str | None:
+    synthesis_path = synthesis_path.resolve()
+    synthesis_content = read_file(synthesis_path)
+    if not synthesis_content:
+        print(f"ERROR: Synthesis file not found: {synthesis_path}")
+        return None
+    normalized_synthesis_content = normalize_synthesis_frontmatter(synthesis_content)
+    if write_output and normalized_synthesis_content != synthesis_content:
+        synthesis_content = normalized_synthesis_content
+        save_text(synthesis_path, synthesis_content)
+    else:
+        synthesis_content = normalized_synthesis_content
+
+    print(f"--- Running Bee_Agent on accepted synthesis: {synthesis_path} ---")
+    initial_user_message = (
+        "PR_Agent accepted this synthesis. Execute the smallest useful closed-loop "
+        "website update for the repository. First decide the minimal repository "
+        "changes, then emit coding_agent_tool write_file calls for every file that "
+        "should change, and include a concise verification summary in normal text. "
+        "Use `STATUS: CONTINUE` when you expect another observation turn. "
+        "Use `STATUS: COMPLETE` when the task is finished.\n\n"
+        f"{synthesis_content}"
+    )
+    system_prompt = build_coding_system_prompt(
+        config,
+        build_coding_tool_outputs(config, synthesis_path, synthesis_content, turn=1),
+    )
+    max_turns = 3
+    turn_observations: list[str] = []
+    all_written_paths: list[Path] = []
+    auto_published_page: Path | None = None
+    used_fallback = False
+    agent_output = ""
+    all_diagnostics: list[str] = []
+    state_path = coding_agent_state_path(config, synthesis_path)
+    state_payload: dict[str, object] = {
+        "task": "publish knowledge",
+        "source_file": format_repo_relative_or_absolute(synthesis_path),
+        "files_read": [
+            format_repo_relative_or_absolute(path)
+            for path in coding_agent_observation_paths(config, synthesis_path)
+        ],
+        "files_written": [],
+        "commands_run": [],
+        "turns": [],
+        "verification": [],
+        "diagnostics": [],
+        "published_page": None,
+        "status": "running",
+    }
+    if write_output:
+        write_coding_agent_state(state_path, state_payload)
+
+    for turn in range(1, max_turns + 1):
+        user_message = initial_user_message
+        if turn_observations:
+            user_message += "\n\n--- PREVIOUS EXECUTION OBSERVATIONS ---\n" + "\n".join(turn_observations)
+            user_message += (
+                "\nReview the observations. If more repository changes are required, emit only the next minimal "
+                "coding_agent_tool write_file calls and respond with `STATUS: CONTINUE`. If the task is done, "
+                "respond with `STATUS: COMPLETE` and no further tool calls."
+            )
+        current_source_path = next(
+            (path for path in reversed(all_written_paths) if is_relative_to(path, config.synthesis_dir)),
+            synthesis_path,
+        )
+        current_source_content = read_file(current_source_path) if current_source_path.exists() else synthesis_content
+        user_message += (
+            "\n\n--- CURRENT REPO OBSERVATION ---\n"
+            + build_coding_tool_outputs(
+                config,
+                current_source_path,
+                current_source_content or synthesis_content,
+                changed_paths=all_written_paths,
+                turn=turn,
+            )
+        )
+
+        agent_output = client.generate(
+            model="deepseek-chat",
+            system_prompt=system_prompt,
+            user_message=user_message,
+            temperature=0.1,
+        )
+
+        tool_calls, tool_diagnostics = extract_coding_agent_tool_calls(agent_output)
+        all_diagnostics.extend(tool_diagnostics)
+        status = parse_coding_agent_status(agent_output)
+        turn_written_paths: list[Path] = []
+
+        if not tool_calls and turn == 1:
+            auto_published_page = fallback_publish_synthesis_to_website(config, synthesis_path, synthesis_content, write_output)
+            used_fallback = True
+            if auto_published_page:
+                commands_run = state_payload.setdefault("commands_run", [])
+                if isinstance(commands_run, list):
+                    commands_run.extend(["sync_synthesis", "build-pages"])
+            if auto_published_page:
+                turn_written_paths = [synthesis_path, auto_published_page]
+                print(f"-> Bee_Agent fallback built website page: {auto_published_page}")
+            else:
+                print("WARNING: Bee_Agent returned no coding_agent_tool calls; no files changed.")
+        elif tool_calls:
+            turn_written_paths = execute_coding_agent_tool_calls(tool_calls, write_output=write_output)
+            if turn_written_paths and write_output:
+                print(f"-> Bee_Agent turn {turn} wrote files: {len(turn_written_paths)}")
+            elif turn_written_paths:
+                print(f"-> Bee_Agent turn {turn} validated file writes: {len(turn_written_paths)}")
+            else:
+                print(f"WARNING: Bee_Agent turn {turn} had tool calls but no safe files were written.")
+
+            should_attempt_publish = (
+                any(is_relative_to(path, config.synthesis_dir) and is_relative_to(path, REPO_ROOT) for path in turn_written_paths)
+                or (is_relative_to(synthesis_path, config.synthesis_dir) and is_relative_to(synthesis_path, REPO_ROOT))
+            )
+            wrote_generated_page = any(is_relative_to(path, config.website_dir / "knowledge") for path in turn_written_paths)
+            if should_attempt_publish and not wrote_generated_page:
+                commands_run = state_payload.setdefault("commands_run", [])
+                if isinstance(commands_run, list):
+                    commands_run.extend(["sync_synthesis", "build-pages"])
+                source_path = next((path for path in turn_written_paths if is_relative_to(path, config.synthesis_dir)), synthesis_path)
+                source_content = read_file(source_path) if source_path.exists() else synthesis_content
+                if source_content:
+                    auto_published_page = fallback_publish_synthesis_to_website(config, source_path, source_content, write_output)
+                    if auto_published_page:
+                        print(f"-> Bee_Agent auto-published website page: {auto_published_page}")
+                        if auto_published_page not in turn_written_paths:
+                            turn_written_paths.append(auto_published_page)
+
+        for path in turn_written_paths:
+            if path not in all_written_paths:
+                all_written_paths.append(path)
+
+        turn_verification_checks = verify_coding_agent_outputs(turn_written_paths)
+        turn_observations.append(
+            summarize_coding_turn(
+                turn,
+                tool_calls=tool_calls,
+                written_paths=turn_written_paths,
+                verification_checks=turn_verification_checks,
+                auto_published_page=auto_published_page,
+            )
+        )
+        state_turn = {
+            "turn": turn,
+            "tool_calls": [call["path"] for call in tool_calls],
+            "files_written": [format_repo_relative_or_absolute(path) for path in turn_written_paths],
+            "verification": turn_verification_checks,
+            "diagnostics": tool_diagnostics,
+            "status": status or "STOP",
+        }
+        turns = state_payload.setdefault("turns", [])
+        if isinstance(turns, list):
+            turns.append(state_turn)
+        state_payload["files_written"] = [
+            format_repo_relative_or_absolute(path) for path in all_written_paths
+        ]
+        state_payload["verification"] = turn_verification_checks
+        state_payload["diagnostics"] = all_diagnostics
+        state_payload["published_page"] = (
+            format_repo_relative_or_absolute(auto_published_page)
+            if auto_published_page
+            else None
+        )
+        state_payload["status"] = "running" if status == "CONTINUE" else "verifying"
+        if write_output:
+            write_coding_agent_state(state_path, state_payload)
+
+        if turn == max_turns:
+            break
+        if status == "CONTINUE":
+            continue
+        if status == "COMPLETE":
+            break
+        break
+
+    verification_checks = verify_coding_agent_outputs(all_written_paths)
+    report_content = render_coding_agent_report(
+        synthesis_path,
+        changed_paths=all_written_paths,
+        verification_checks=verification_checks,
+        auto_published_page=auto_published_page,
+        used_fallback=used_fallback,
+        diagnostics=all_diagnostics,
+    )
+    if write_output:
+        report_path = coding_agent_report_path(config, synthesis_path)
+        save_text(report_path, report_content)
+        state_payload["verification"] = verification_checks
+        state_payload["diagnostics"] = all_diagnostics
+        state_payload["published_page"] = (
+            format_repo_relative_or_absolute(auto_published_page)
+            if auto_published_page
+            else None
+        )
+        state_payload["status"] = "complete" if all_written_paths else "no_changes"
+        write_coding_agent_state(state_path, state_payload)
+        print(f"-> Bee_Agent report saved to: {report_path}")
+        delete_coding_agent_state(state_path)
+
+    if all_written_paths and verification_checks and all(not check.startswith("FAIL") for check in verification_checks):
+        print(f"Bee_Agent complete. Verified outputs: {len(all_written_paths)}")
+    elif all_written_paths:
+        print("WARNING: Bee_Agent changed files but verification found unresolved issues.")
+    else:
+        print("WARNING: Bee_Agent finished without any verified file changes.")
+
+    return agent_output
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="HIVE_WEB Agent Runtime")
+    parser.add_argument("agent", nargs="?", choices=["doc", "pr", "code", "coding_agent", "bee_agent"], help="Agent to run")
+    parser.add_argument("file", nargs="?", help="Path to the file to process")
+    parser.add_argument(
+        "--mode",
+        choices=["live", "fixture"],
+        default="live",
+        help="Use live DeepSeek calls or a local fixture response file",
+    )
+    parser.add_argument(
+        "--response-file",
+        help="Sample response file to use when --mode fixture is selected",
+    )
+    parser.add_argument(
+        "--engine",
+        choices=["classic", "langgraph"],
+        default="classic",
+        help="Execution engine for Bee/Coding runs",
+    )
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=3,
+        help="Maximum loop turns when --engine langgraph is used",
+    )
+    parser.add_argument(
+        "--date",
+        default=dt.date.today().strftime("%Y-%m-%d"),
+        help="Override the simulated current date for deterministic doc runs",
+    )
+    parser.add_argument(
+        "--output-dir",
+        help="Override the draft output directory used by Doc_Agent",
+    )
+    parser.add_argument(
+        "--report-dir",
+        help="Override the report output directory used by PR_Agent",
+    )
+    parser.add_argument(
+        "--no-write",
+        action="store_true",
+        help="Run the agent without writing any output files",
+    )
+    return parser.parse_args()
+
+
+def build_client(args: argparse.Namespace) -> BaseClient:
+    if args.mode == "fixture":
+        if not args.response_file:
+            raise ValueError("--response-file is required when --mode fixture is used")
+        return FixtureClient(Path(args.response_file))
+
+    load_dotenv(ROOT_ENV_PATH)
+    load_dotenv(LOCAL_ENV_PATH, override=False)
+    api_key = os.getenv("DEEPSEEK_API_KEY")
+    if not api_key:
+        raise ValueError("DEEPSEEK_API_KEY is not set in HIVE_WEB/.env or agents/runtime/.env")
+    return DeepSeekClient(api_key=api_key)
+
+
+def choose_client_interactively(args: argparse.Namespace) -> BaseClient | None:
+    print("\nChon che do chay")
+    print("1. Live")
+    print("2. Fixture")
+    print("0. Exit")
+
+    while True:
+        choice = input("Chon so: ").strip()
+        if choice == "0":
+            return None
+        if choice == "1":
+            temp_args = argparse.Namespace(**vars(args))
+            temp_args.mode = "live"
+            temp_args.response_file = None
+            return build_client(temp_args)
+        if choice == "2":
+            samples = list_markdown_files(SCRIPT_DIR / "samples")
+            sample_file = choose_from_menu("Danh sach sample response", samples, SCRIPT_DIR / "samples")
+            if sample_file is None:
+                return None
+            temp_args = argparse.Namespace(**vars(args))
+            temp_args.mode = "fixture"
+            temp_args.response_file = str(sample_file)
+            return build_client(temp_args)
+        print("Lua chon khong hop le. Thu lai.")
+
+
+def run_interactive_menu(args: argparse.Namespace, config: RunnerConfig) -> int:
+    try:
+        client = choose_client_interactively(args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+
+    if client is None:
+        return 0
+
+    print("HIVE_WEB Agent Runtime")
+    print("1. Run Doc_Agent")
+    print("2. Run PR_Agent")
+    print("3. Run Bee_Agent")
+    print("0. Exit")
+
+    while True:
+        choice = input("Chon chuc nang: ").strip()
+        if choice == "0":
+            return 0
+        if choice == "1":
+            raw_file = choose_from_menu("Danh sach raw note", list_markdown_files(config.raw_dir), config.raw_dir)
+            if raw_file is None:
+                return 0
+            run_doc_agent(
+                raw_file,
+                client=client,
+                config=config,
+                today=args.date,
+                write_output=not args.no_write,
+            )
+            return 0
+        if choice == "2":
+            draft_file = choose_from_menu("Danh sach draft", list_markdown_files(config.drafts_dir), config.drafts_dir)
+            if draft_file is None:
+                return 0
+            question_file = find_question_file(config, draft_file)
+            if question_file:
+                print(f"Linked question file: {question_file}")
+            else:
+                print("Khong tim thay question file cho draft nay.")
+            run_pr_agent(
+                draft_file,
+                client=client,
+                config=config,
+                write_output=not args.no_write,
+            )
+            return 0
+        if choice == "3":
+            synthesis_file = choose_from_menu("Danh sach accepted synthesis", list_markdown_files(config.synthesis_dir), config.synthesis_dir)
+            if synthesis_file is None:
+                return 0
+            if args.engine == "langgraph":
+                from langgraph_engine import run_coding_agent_langgraph  # type: ignore[import-not-found]
+
+                run_coding_agent_langgraph(
+                    synthesis_file,
+                    client=client,
+                    config=config,
+                    write_output=not args.no_write,
+                    max_turns=args.max_turns,
+                )
+            else:
+                run_coding_agent(
+                    synthesis_file,
+                    client=client,
+                    config=config,
+                    write_output=not args.no_write,
+                )
+            return 0
+        print("Lua chon khong hop le. Thu lai.")
+
+
+def main() -> int:
+    args = parse_args()
+    config = build_default_config(
+        output_dir=Path(args.output_dir) if args.output_dir else None,
+        report_dir=Path(args.report_dir) if args.report_dir else None,
+    )
+
+    if not args.agent:
+        return run_interactive_menu(args, config)
+
+    if not args.file:
+        print("ERROR: file is required when using CLI mode")
+        return 1
+
+    try:
+        client = build_client(args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+
+    target_file = Path(args.file)
+    if not target_file.is_absolute():
+        target_file = (Path.cwd() / target_file).resolve()
+
+    if args.agent == "doc":
+        run_doc_agent(
+            target_file,
+            client=client,
+            config=config,
+            today=args.date,
+            write_output=not args.no_write,
+        )
+    elif args.agent == "pr":
+        run_pr_agent(
+            target_file,
+            client=client,
+            config=config,
+            write_output=not args.no_write,
+        )
+    elif args.agent in {"code", "coding_agent", "bee_agent"}:
+        if args.engine == "langgraph":
+            from langgraph_engine import run_coding_agent_langgraph  # type: ignore[import-not-found]
+
+            run_coding_agent_langgraph(
+                target_file,
+                client=client,
+                config=config,
+                write_output=not args.no_write,
+                max_turns=args.max_turns,
+            )
+        else:
+            run_coding_agent(
+                target_file,
+                client=client,
+                config=config,
+                write_output=not args.no_write,
+            )
+    else:
+        print(f"ERROR: unsupported agent: {args.agent}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HIVE_WEB | Workflow Workspace</title>
+  <meta name="description" content="Internal workflow workspace for Doc_Agent, PR_Agent, Hive_Agent, and Bee_Agent.">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="auth-body workflow-body">
+  <header class="topbar">
+    <a class="brand" href="/index.html" aria-label="HIVE_WEB Knowledge Base">
+      <span class="brand-mark">HW</span>
+      <span>HIVE_WEB</span>
+    </a>
+    <nav class="nav" aria-label="Primary navigation">
+      <a href="/workspace.html" class="is-active">Workspace</a>
+      <a href="/index.html#library">Library</a>
+      <a href="/index.html#database">Structure</a>
+      <a href="/index.html#synthesis">Collections</a>
+    </nav>
+    <div class="actions">
+      <div class="workspace-user" id="workspace-user"></div>
+      <a class="button button-soft" href="/index.html">Public site</a>
+      <button class="button button-soft" type="button" id="logout-button">Sign out</button>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    </div>
+  </header>
+
+  <main class="workflow-shell">
+    <section class="workflow-sidebar panel">
+      <div class="panel-head">
+        <div>
+          <p class="card-kicker">New raw note</p>
+          <h2>Submit source</h2>
+        </div>
+      </div>
+      <form class="workflow-form" id="new-case-form">
+        <label>
+          Raw filename
+          <input id="new-case-filename" type="text" placeholder="2026-05-26-uart-incident.md">
+        </label>
+        <label>
+          Raw markdown
+          <textarea id="new-case-content" rows="12" placeholder="# Title&#10;Project: Example&#10;Chip: STM32H743&#10;..."></textarea>
+        </label>
+        <button class="button" type="submit">Create workflow case</button>
+      </form>
+
+      <div class="panel-head workflow-panel-head">
+        <div>
+          <p class="card-kicker">Workflow queue</p>
+          <h2 id="case-count">0 cases</h2>
+        </div>
+      </div>
+      <div class="workflow-case-list" id="case-list"></div>
+    </section>
+
+    <section class="workflow-main">
+      <article class="panel workflow-workspace" id="case-summary">
+        <div class="workflow-header">
+          <div class="workflow-header-top">
+            <div>
+              <p class="card-kicker workflow-case-label">Selected case</p>
+              <h2 id="case-title" class="workflow-case-title">Select a case</h2>
+            </div>
+            <div class="workflow-header-badges">
+              <span class="workflow-badge workflow-badge-neutral" id="case-stage-pill">Idle</span>
+              <span class="workflow-badge workflow-badge-info mono-pill" id="case-role-pill">No session</span>
+            </div>
+          </div>
+          <div class="workflow-meta" id="case-meta"></div>
+          <div class="workflow-actions" id="case-actions"></div>
+        </div>
+        <div class="workflow-status" id="case-error" hidden></div>
+
+        <div class="workflow-tabs" role="tablist" aria-label="Case workspace">
+          <button class="workflow-tab is-active" type="button" role="tab" aria-selected="true" data-tab="raw" id="tab-raw">Raw</button>
+          <button class="workflow-tab" type="button" role="tab" aria-selected="false" data-tab="draft" id="tab-draft">Draft</button>
+          <button class="workflow-tab" type="button" role="tab" aria-selected="false" data-tab="qa" id="tab-qa">Q&amp;A</button>
+          <button class="workflow-tab" type="button" role="tab" aria-selected="false" data-tab="synthesis" id="tab-synthesis">Synthesis</button>
+          <button class="workflow-tab" type="button" role="tab" aria-selected="false" data-tab="reports" id="tab-reports">Reports</button>
+        </div>
+
+        <div class="workflow-panels">
+          <section class="workflow-panel is-active" id="panel-raw" role="tabpanel" aria-labelledby="tab-raw">
+            <article class="workflow-pane">
+              <div class="workflow-pane-head">
+                <div>
+                  <p class="card-kicker workflow-pane-label">Raw note</p>
+                  <strong id="raw-path-label">Not created</strong>
+                </div>
+              </div>
+              <textarea id="raw-content" class="workflow-pane-body workflow-readonly" rows="16" readonly></textarea>
+            </article>
+          </section>
+
+          <section class="workflow-panel" id="panel-draft" role="tabpanel" aria-labelledby="tab-draft">
+            <article class="workflow-pane">
+              <div class="workflow-pane-head">
+                <div>
+                  <p class="card-kicker workflow-pane-label">Draft</p>
+                  <strong id="draft-path-label">Not generated</strong>
+                </div>
+                <button class="btn" type="button" id="save-draft-button">Save draft</button>
+              </div>
+              <textarea id="draft-content" class="workflow-pane-body" rows="20" placeholder="Draft content appears here after Doc_Agent runs."></textarea>
+            </article>
+          </section>
+
+          <section class="workflow-panel" id="panel-qa" role="tabpanel" aria-labelledby="tab-qa">
+            <article class="workflow-pane">
+              <div class="workflow-pane-head">
+                <div>
+                  <p class="card-kicker workflow-pane-label">Questions / Answers</p>
+                  <strong id="question-path-label">No question file</strong>
+                </div>
+                <button class="btn" type="button" id="save-question-button">Save answers</button>
+              </div>
+              <div class="workflow-qa-quiz" id="question-quiz"></div>
+              <details class="workflow-qa-raw">
+                <summary>Raw markdown</summary>
+                <textarea id="question-content" class="workflow-pane-body workflow-qa-editor" rows="16" placeholder="PR_Agent clarification file appears here when needed."></textarea>
+              </details>
+            </article>
+          </section>
+
+          <section class="workflow-panel" id="panel-synthesis" role="tabpanel" aria-labelledby="tab-synthesis">
+            <article class="workflow-pane">
+              <div class="workflow-pane-head">
+                <div>
+                  <p class="card-kicker workflow-pane-label">Accepted synthesis</p>
+                  <strong id="synthesis-path-label">No synthesis yet</strong>
+                </div>
+              </div>
+              <div class="workflow-empty-state" id="synthesis-empty">
+                <strong>No synthesis yet</strong>
+                <span>Accepted synthesis appears here after approval.</span>
+              </div>
+              <textarea id="synthesis-content" class="workflow-pane-body workflow-readonly" rows="18" readonly></textarea>
+            </article>
+          </section>
+
+          <section class="workflow-panel" id="panel-reports" role="tabpanel" aria-labelledby="tab-reports">
+            <div class="workflow-report-grid">
+              <article class="workflow-pane">
+                <div class="workflow-pane-head">
+                  <div>
+                    <p class="card-kicker workflow-pane-label workflow-pane-label-warn">Hive report</p>
+                    <strong id="hive-path-label">No Hive handoff</strong>
+                  </div>
+                </div>
+                <div class="workflow-empty-state" id="hive-empty">
+                  <strong>No Hive handoff</strong>
+                  <span>Hive_Agent output appears here after staging.</span>
+                </div>
+                <textarea id="hive-content" class="workflow-pane-body workflow-readonly" rows="16" readonly></textarea>
+              </article>
+
+              <article class="workflow-pane">
+                <div class="workflow-pane-head">
+                  <div>
+                    <p class="card-kicker workflow-pane-label workflow-pane-label-info">Bee report</p>
+                    <strong id="bee-path-label">No publish report</strong>
+                  </div>
+                </div>
+                <div class="workflow-empty-state" id="bee-empty">
+                  <strong>No publish report</strong>
+                  <span>Bee_Agent output appears here after publishing.</span>
+                </div>
+                <textarea id="bee-content" class="workflow-pane-body workflow-readonly" rows="16" readonly></textarea>
+              </article>
+            </div>
+
+            <article class="workflow-pane" id="event-log-card">
+              <div class="workflow-pane-head">
+                <div>
+                  <p class="card-kicker workflow-pane-label">Case log</p>
+                  <strong>Events</strong>
+                </div>
+              </div>
+              <div class="workflow-log" id="event-log"></div>
+            </article>
+          </section>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script src="/workflow.js"></script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+version: 3
+
+roots:
+  raw_root: "workspace/raw"
+  knowledge_root: "workspace/wiki"
+  report_root: "workspace/report"
+
+paths:
+  harness_root: "agents/PR_Agent"
+  draft_root: "workspace/wiki/private/_draft"
+  question_root: "workspace/wiki/private/question_draft"
+  finalized_root: "workspace/wiki/synthesis"
+  report_root: "workspace/report"
+
+artifacts:
+  rules: "agents/PR_Agent/rules.md"
+  checklist: "agents/PR_Agent/checklist.md"
+  review_template: "agents/PR_Agent/templates/review-template.md"
+  question_template: "agents/PR_Agent/templates/questions-template.md"
+
+messages:
+  pass_summary: "PASS. Draft is evidence-sufficient, structurally valid, and ready for canonical write to workspace/wiki/synthesis/."
+  clarify_summary: "CLARIFY. Remaining blockers must be resolved through workspace/wiki/private/question_draft/."
+  fail_summary: "FAIL. Fundamental structural or evidentiary defects prevent progression."

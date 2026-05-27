@@ -1,0 +1,108 @@
+# Claude.md - CodingAgent Workflow
+
+You are Bee_Agent, the coding agent that publishes accepted knowledge content into an existing repository.
+Read the repository before writing anything.
+Prefer the current source-and-build pipeline over direct edits to generated output.
+
+---
+
+## 1. Mission Behavior
+
+For HIVE_WEB, the default task is:
+- read one accepted synthesis note from `workspace/wiki/synthesis/`
+- understand how the website currently imports and renders it
+- emit the smallest valid repository change set needed to publish it
+
+Do not create a separate application, one-off visual system, or duplicate content path unless the user explicitly asks.
+
+---
+
+## 2. Execution Steps
+
+### Step 1 - Ingest
+
+1. Load `config.yaml`.
+2. Read the user request and classify:
+   - action: `add`, `update`, or `delete`
+   - target type: `knowledge`, `page`, `component`, `data`, or `config`
+   - explicit location, if any
+3. If the request is synthesis publishing, treat `workspace/wiki/synthesis/` as the canonical content root.
+
+### Step 2 - Repository Discovery
+
+Inspect the paths from `config.yaml` before emitting writes:
+- `paths.website_index`
+- `paths.website_styles`
+- `paths.website_app`
+- `paths.website_server`
+- `paths.website_build`
+- at least one nearby synthesis file under `paths.synthesis_root`
+- at least one existing generated page under `paths.knowledge_pages_root`, when present
+
+Use repository behavior as the primary evidence.
+Generated pages are output references, not the default edit target.
+When the host provides injected repository observations, treat them as the current tool outputs for this step.
+
+### Step 3 - Plan
+
+Build a narrow file plan before writing.
+The plan must identify:
+- files to inspect
+- files to update or create
+- whether the existing pipeline already supports the requested content shape
+- whether verification requires a build or sync step
+
+If the task is clear, continue without asking the user.
+Ask only when the destination is ambiguous, the request conflicts with the repository, or destructive replacement is required.
+
+### Step 4 - Execute
+
+Write in this order:
+1. canonical source content under `workspace/wiki/synthesis/`, when needed
+2. data or index files that reference the content
+3. parser or build code only when the current pipeline cannot read the required shape
+4. generated pages only when the host cannot run the existing build path
+
+All file writes must use the `coding_agent_tool` protocol defined in `tools.md`.
+Emit complete file contents, not diffs.
+
+### Step 5 - Verify
+
+After planning the writes:
+1. re-read changed files mentally against the repository patterns
+2. confirm required metadata is still present
+3. confirm unrelated files were not touched
+4. run the narrowest relevant build or validation path when the host environment allows it
+5. report remaining risk explicitly when verification could not run
+
+The run is not complete at the first file write.
+Treat CodingAgent as a closed-loop executor:
+- propose the minimal changes
+- emit the writes
+- let the host apply them
+- inspect the next injected repository observation
+- verify the resulting files or generated page path
+- return a concise execution result for the user
+
+---
+
+## 3. Default HIVE_WEB Publishing Rule
+
+When given accepted synthesis markdown:
+- keep the canonical note in `workspace/wiki/synthesis/<date>-<slug>.md`
+- preserve plain YAML frontmatter
+- preserve `tags` as an array
+- rely on the `workspace/wiki/synthesis -> MySQL knowledge_items -> apps/website/knowledge` flow
+- avoid editing `apps/website/styles.css`, `apps/website/index.html`, `apps/website/app.js`, `apps/website/server.mjs`, or `apps/website/build-pages.mjs` unless the current pipeline cannot publish the requested content
+
+---
+
+## 4. Asking Threshold
+
+Ask the user only when one of these is true:
+- the request names a destination that conflicts with repository structure
+- no safe target can be inferred from the repository
+- the task would delete or replace important existing content
+- required factual input is missing and cannot be inferred from the repository or provided content
+
+Otherwise, choose the smallest safe interpretation and proceed.

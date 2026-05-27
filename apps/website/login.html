@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HIVE_WEB | Sign in</title>
+  <meta name="description" content="Operator sign-in page for the HIVE_WEB knowledge workspace.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="auth-body auth-page">
+  <header class="topbar">
+    <a class="brand" href="/index.html" aria-label="HIVE_WEB Knowledge Base">
+      <span class="brand-mark">HW</span>
+      <span>HIVE_WEB</span>
+    </a>
+    <nav class="nav" aria-label="Primary navigation">
+      <a href="/index.html#library">Library</a>
+      <a href="/index.html#database">Structure</a>
+      <a href="/index.html#synthesis">Collections</a>
+    </nav>
+    <div class="actions">
+      <a class="button button-soft" href="/index.html">Back to site</a>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    </div>
+  </header>
+
+  <main class="auth-shell">
+    <section class="auth-hero fade-up is-visible">
+      <p class="eyebrow">Operator Access</p>
+      <h1>Sign in to manage reviewed knowledge and the publishing workflow.</h1>
+      <p class="lede">
+        This page is for internal HIVE_WEB operators. Use it to review notes, watch indexing status,
+        and manage focused publishing work without turning the public library into an admin dashboard.
+      </p>
+
+      <div class="auth-stage panel">
+        <div class="auth-stage__grid" aria-hidden="true"></div>
+        <div class="auth-stage__top">
+          <div>
+            <p class="card-kicker">Workspace status</p>
+            <h2>Review queue is ready</h2>
+          </div>
+          <span class="status-pill auth-status-pill">Local mode</span>
+        </div>
+        <div class="pipeline-list auth-pipeline">
+          <div class="pipeline-step">
+            <span class="pipeline-index">01</span>
+            <div>
+              <strong>Review accepted notes</strong>
+              <p>Re-open synthesis notes, compare metadata, and confirm the final content before publish.</p>
+            </div>
+          </div>
+          <div class="pipeline-step">
+            <span class="pipeline-index">02</span>
+            <div>
+              <strong>Track ownership</strong>
+              <p>Track ownership across the workflow so handoff from note to knowledge page stays clean.</p>
+            </div>
+          </div>
+          <div class="pipeline-step">
+            <span class="pipeline-index">03</span>
+            <div>
+              <strong>Publish with context</strong>
+              <p>Keep technical origin links intact so later lookups still preserve traceability.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="auth-notes">
+        <div>
+          <strong>Scoped access</strong>
+          <p>The form is still a UI scaffold. When backend auth is ready, this flow can connect to a real session.</p>
+        </div>
+        <div>
+          <strong>Designed for operators</strong>
+          <p>The interface stays focused on review and publishing instead of stretching the public site into a mixed dashboard.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel auth-card fade-up is-visible">
+      <div class="auth-card__header">
+        <div>
+          <p class="card-kicker">Sign in</p>
+          <h2>Welcome back</h2>
+        </div>
+        <span class="pill type mono-pill">HW/LOCAL</span>
+      </div>
+
+      <form class="auth-form" id="mh-login-form">
+        <label>
+          Work email
+          <input id="mh-email" type="email" placeholder="operator@hiveweb.local" autocomplete="email">
+        </label>
+        <label>
+          Password
+          <div class="auth-password">
+            <input id="mh-password" type="password" placeholder="Enter your password" autocomplete="current-password">
+            <button class="auth-password__toggle" type="button" aria-controls="mh-password" aria-label="Show password">Show</button>
+          </div>
+        </label>
+
+        <div class="auth-row">
+          <label class="checkline">
+            <input type="checkbox">
+            <span>Remember this browser</span>
+          </label>
+          <a class="text-link" href="#">Forgot password?</a>
+        </div>
+
+        <button class="button auth-submit" type="submit">Sign in to workspace</button>
+      </form>
+
+      <div class="auth-divider"><span>or continue with</span></div>
+
+      <div class="auth-alt">
+        <button class="btn auth-sso" type="button">GitHub SSO</button>
+        <button class="btn auth-sso" type="button">Email magic link</button>
+      </div>
+
+      <div class="auth-footnote">
+        <strong>Session note</strong>
+        <p>Local operator accounts are enabled on the Node server. Demo users: operator, senior, and admin.</p>
+        <p class="mono-login">operator@hiveweb.local / operator123<br>senior@hiveweb.local / senior123<br>admin@hiveweb.local / admin123</p>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const form = document.getElementById("mh-login-form");
+    const passwordInput = document.getElementById("mh-password");
+    const passwordToggle = document.querySelector(".auth-password__toggle");
+
+    passwordToggle.addEventListener("click", () => {
+      const showing = passwordInput.type === "text";
+      passwordInput.type = showing ? "password" : "text";
+      passwordToggle.textContent = showing ? "Show" : "Hide";
+      passwordToggle.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+    });
+
+    async function request(path, payload) {
+      const response = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.error || "Request failed");
+      return body;
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        await request("/api/auth/login", {
+          email: document.getElementById("mh-email").value,
+          password: document.getElementById("mh-password").value,
+        });
+        window.location.href = "/workspace.html";
+      } catch (error) {
+        alert(error.message);
+      }
+    });
+
+    document.querySelector("[data-theme-toggle]")?.addEventListener("click", () => {
+      const root = document.documentElement;
+      const nextTheme = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", nextTheme);
+    });
+
+    fetch("/api/auth/session")
+      .then((response) => response.json())
+      .then((payload) => {
+        if (payload.user) {
+          window.location.href = "/workspace.html";
+        }
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

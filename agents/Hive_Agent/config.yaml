@@ -1,0 +1,35 @@
+version: 1
+
+roots:
+  knowledge_root: "workspace/wiki"
+  report_root: "workspace/report"
+  website_root: "apps/website"
+  database_root: "."
+  llm_wiki_root: "workspace/llm_wiki"
+
+paths:
+  harness_root: "agents/Hive_Agent"
+  accepted_root: "workspace/wiki/synthesis"
+  private_root: "workspace/wiki/private"
+  ingestion_report_root: "workspace/report"
+  state_root: "workspace/report"
+  handoff_target_root: "apps/website"
+  bee_agent_harness: "agents/Bee_Agent"
+  database_file: "mysql://DB_HOST:DB_PORT/DB_NAME#knowledge_items"
+  llm_wiki_repo_root: "workspace/llm_wiki"
+  llm_wiki_project_root: "workspace/llm_wiki"
+  llm_wiki_ingest_subdir: "raw/sources/hive-web"
+  llm_wiki_api_base: "http://127.0.0.1:19828/api/v1"
+  style_search_roots:
+    - "workspace/wiki/synthesis"
+    - "apps/website"
+    - "workspace/llm_wiki"
+
+artifacts:
+  workflow: "agents/Hive_Agent/docs/workflow.md"
+  anti_patterns: "agents/Hive_Agent/docs/anti-patterns.md"
+  ingestion_template: "agents/Hive_Agent/templates/ingestion-record.md"
+  handoff_template: "agents/Hive_Agent/templates/bee-handoff.md"
+
+messages:
+  completion_template: "Hive_Agent staged [filename] into llm_wiki. State: [state]. Handoff: [handoff]. Verification: [checks]. Remaining risk: [risk]."

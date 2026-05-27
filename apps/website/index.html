@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HIVE_WEB Knowledge Base</title>
+  <meta name="description" content="Technical reference website backed by Bee Agent published knowledge records in MySQL knowledge_items.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#top" aria-label="HIVE_WEB Knowledge Base">
+      <span class="brand-mark">HW</span>
+      <span>HIVE_WEB</span>
+    </a>
+    <nav class="nav" aria-label="Primary navigation">
+      <a href="#library">Library</a>
+      <a href="#database">Structure</a>
+      <a href="#synthesis">Collections</a>
+    </nav>
+    <div class="actions">
+      <button class="search-trigger" type="button" data-open-search>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4.2-4.2"></path></svg>
+        <span>Search knowledge...</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+      <a class="button button-soft" href="/login.html">Sign in</a>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="hero-grid" aria-hidden="true"></div>
+      <div class="hero-shell">
+        <div class="hero-copy">
+          <p class="eyebrow">Embedded knowledge | synthesis notes | fast lookup</p>
+          <h1>A technical reference website for engineers working from reviewed field knowledge.</h1>
+          <p class="lede">
+            HIVE_WEB turns Hive Agent handoff payloads into a searchable reference library
+            so firmware and hardware engineers can look up prior bugs, rollout decisions, and implementation risks.
+          </p>
+          <div class="hero-actions">
+            <a class="button" href="#library">Open Library</a>
+            <a class="button button-ghost" href="/login.html">Open Login</a>
+          </div>
+          <div class="hero-meta" aria-label="Knowledge base metrics">
+            <span><strong data-stat="articles">0</strong> articles</span>
+            <span><strong data-stat="projects">0</strong> projects</span>
+            <span><strong data-stat="tags">0</strong> tags</span>
+            <span><strong data-stat="concepts">0</strong> concepts</span>
+          </div>
+        </div>
+
+        <aside class="hero-console panel">
+          <div class="console-head">
+            <div>
+              <p class="card-kicker">Reference Scope</p>
+              <h2>How engineers use it</h2>
+            </div>
+            <span class="status-pill status-pill-live">Indexed</span>
+          </div>
+          <div class="pipeline-list">
+            <div class="pipeline-step">
+              <span class="pipeline-index">01</span>
+              <div>
+                <strong>Search by problem</strong>
+                <p>Look up symptoms, chips, projects, and tags when debugging or reviewing changes.</p>
+              </div>
+            </div>
+            <div class="pipeline-step">
+              <span class="pipeline-index">02</span>
+              <div>
+                <strong>Read distilled notes</strong>
+                <p>Open a cleaned technical page instead of digging through raw reports or chat logs.</p>
+              </div>
+            </div>
+            <div class="pipeline-step">
+              <span class="pipeline-index">03</span>
+              <div>
+                <strong>Reuse prior decisions</strong>
+                <p>Carry lessons, failure patterns, and rollout constraints into the next implementation.</p>
+              </div>
+            </div>
+          </div>
+          <div class="console-strip">
+            <span>Source of truth</span>
+            <strong>Hive_Agent handoff -> MySQL knowledge_items -> knowledge pages</strong>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-title">
+        <h2>Why This Site Exists</h2>
+        <p>This is a technical lookup surface, not an admin dashboard. The homepage should help engineers understand what can be found here.</p>
+      </div>
+      <div class="grid grid-3">
+        <article class="card spotlight-card">
+          <span class="card-icon">BG</span>
+          <p class="card-kicker">Bugs</p>
+          <h3>Capture failure patterns</h3>
+          <p>DMA, cache, brownout, bus recovery, and other field issues stay searchable after the original incident is over.</p>
+        </article>
+        <article class="card spotlight-card">
+          <span class="card-icon">AR</span>
+          <p class="card-kicker">Architecture</p>
+          <h3>Preserve rollout decisions</h3>
+          <p>Concept and rollout notes document tradeoffs, risks, and constraints that matter later during integration.</p>
+        </article>
+        <article class="card spotlight-card">
+          <span class="card-icon">LK</span>
+          <p class="card-kicker">Lookup</p>
+          <h3>Navigate by chip, project, or tag</h3>
+          <p>The site is optimized for fast retrieval, not data entry. Filters and article pages are the primary interaction surface.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="library" class="section">
+      <div class="section-title">
+        <h2>Knowledge Library</h2>
+        <p>Browse synthesis notes, apply focused filters, inspect tags, and jump to each dedicated record page.</p>
+      </div>
+      <div class="workspace workspace-wide">
+        <aside class="panel filters" aria-label="Library filters">
+          <div class="panel-head">
+            <div>
+              <p class="card-kicker">Filter set</p>
+              <h3>Refine the library</h3>
+            </div>
+          </div>
+          <label>
+            Search
+            <input id="filter-search" type="search" placeholder="Project, chip, tag, title">
+          </label>
+          <label>
+            Type
+            <select id="filter-type">
+              <option value="">All types</option>
+            </select>
+          </label>
+          <label>
+            Status
+            <select id="filter-status">
+              <option value="">All statuses</option>
+            </select>
+          </label>
+          <div class="filter-actions">
+            <button class="button" type="button" data-sync>Refresh Library</button>
+            <button class="button button-soft" type="button" data-clear-filters>Clear filters</button>
+          </div>
+        </aside>
+
+        <div class="library-stack">
+          <div class="library-toolbar panel">
+            <div>
+              <p class="card-kicker">Browse</p>
+              <h3 data-library-count>0 records in view</h3>
+            </div>
+            <p class="muted">Open each entry as a dedicated reference page. Search also indexes body text when the API is available.</p>
+          </div>
+          <div class="knowledge-list knowledge-grid" id="knowledge-list" aria-live="polite"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="database" class="section">
+      <div class="section-title">
+        <h2>Database Shape</h2>
+        <p>The storage model stays intentionally small so the website remains a lightweight technical reference layer over accepted synthesis notes.</p>
+      </div>
+      <div class="grid grid-3">
+        <article class="card">
+          <span class="card-icon">KB</span>
+          <p class="card-kicker">knowledge_items</p>
+          <h3>Wiki records</h3>
+          <p>Stores title, slug, type, project, chip, status, tags, source path, and the canonical markdown body.</p>
+        </article>
+        <article class="card">
+          <span class="card-icon">TG</span>
+          <p class="card-kicker">tags_json</p>
+          <h3>Topic grouping</h3>
+          <p>Tags keep recurring problem domains such as DMA, cache, bootloader, or brownout easy to revisit across projects.</p>
+        </article>
+        <article class="card">
+          <span class="card-icon">SR</span>
+          <p class="card-kicker">source_path</p>
+          <h3>Trace back to origin</h3>
+          <p>Each page still points back to the synthesis markdown source so engineers can audit context when needed.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="synthesis" class="section">
+      <div class="section-title">
+        <h2>Topic Collections</h2>
+        <p>Use broad groupings to scan what kind of knowledge is available before drilling into specific records.</p>
+      </div>
+      <div class="board" id="synthesis-board"></div>
+    </section>
+  </main>
+
+  <div class="search-modal" data-search-modal hidden>
+    <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search">
+      <input id="search-input" type="search" placeholder="Search title, project, tag, body..." autocomplete="off">
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <template id="empty-state-template">
+    <div class="empty-state">
+      <strong>No records match.</strong>
+      <span>Change filters or refresh the published library.</span>
+    </div>
+  </template>
+
+  <script src="app.js"></script>
+</body>
+</html>
