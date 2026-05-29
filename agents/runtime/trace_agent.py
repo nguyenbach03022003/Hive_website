@@ -1,9 +1,11 @@
 import argparse
 import datetime as dt
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
 import time
 import uuid
+import webbrowser
 from pathlib import Path
 
 from runner import (
@@ -268,11 +270,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--report-dir", help="Override report output directory")
     parser.add_argument("--trace-dir", help="Directory to write request/response traces")
     parser.add_argument("--watch", action="store_true", help="Watch the trace directory and print new request/response payloads to the terminal")
-    parser.add_argument("--gui", action="store_true", help="Open a desktop GUI for browsing watched traces")
-    parser.add_argument("--poll-interval", type=float, default=0.75, help="Polling interval in seconds for --watch mode")
+    parser.add_argument("--gui", action="store_true", help="Open the browser trace viewer for watched traces")
+    parser.add_argument("--poll-interval", type=float, default=0.75, help="Polling interval in seconds for watch/viewer refresh")
     parser.add_argument("--no-write", action="store_true", help="Run without writing normal agent outputs")
     args = parser.parse_args()
-    if not args.watch and (not args.agent or not args.file):
+    if not (args.watch or args.gui) and (not args.agent or not args.file):
         parser.error("the following arguments are required: agent, file")
     return args
 
@@ -400,7 +402,7 @@ def watch_trace_directory(trace_dir: Path, poll_interval: float) -> int:
         return 0
 
 
-def launch_trace_gui(trace_dir: Path, poll_interval: float) -> int:
+def _launch_legacy_trace_gui(trace_dir: Path, poll_interval: float) -> int:
     try:
         import tkinter as tk
         from tkinter import ttk
@@ -939,6 +941,74 @@ def launch_trace_gui(trace_dir: Path, poll_interval: float) -> int:
     return 0
 
 
+def launch_trace_gui(trace_dir: Path, poll_interval: float) -> int:
+    trace_dir = trace_dir.resolve()
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    viewer_path = SCRIPT_DIR / "trace_viewer.html"
+    if not viewer_path.exists():
+        print(f"ERROR: Trace viewer template not found: {viewer_path}")
+        return 1
+
+    class TraceViewerHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path in {"/", "/trace_viewer.html"}:
+                self._send_file(viewer_path, "text/html; charset=utf-8")
+            elif path == "/api/traces":
+                self._send_json({
+                    "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "poll_interval": poll_interval,
+                    "trace_dir": str(trace_dir),
+                    "runs": load_trace_runs(trace_dir),
+                })
+            else:
+                self.send_error(404, "Not found")
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+        def _send_file(self, path: Path, content_type: str) -> None:
+            try:
+                body = path.read_bytes()
+            except OSError:
+                self.send_error(500, "Unable to read viewer")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, payload: dict[str, object]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), TraceViewerHandler)
+    except OSError as exc:
+        print(f"ERROR: Could not start trace viewer server: {exc}")
+        return 1
+
+    url = f"http://127.0.0.1:{server.server_port}/trace_viewer.html"
+    print(f"Trace viewer: {url}")
+    print(f"Trace directory: {trace_dir}")
+    print("Press Ctrl+C to stop the viewer server.")
+    webbrowser.open(url)
+    try:
+        server.serve_forever(poll_interval=max(min(poll_interval, 1.0), 0.1))
+    except KeyboardInterrupt:
+        print("\nStopped trace viewer server.")
+    finally:
+        server.server_close()
+    return 0
+
+
 def main() -> int:
     args = parse_args()
     config = build_default_config(
@@ -947,9 +1017,9 @@ def main() -> int:
     )
     trace_dir = Path(args.trace_dir) if args.trace_dir else (config.reports_dir / "agent_traces")
 
+    if args.gui:
+        return launch_trace_gui(trace_dir, args.poll_interval)
     if args.watch:
-        if args.gui:
-            return launch_trace_gui(trace_dir, args.poll_interval)
         return watch_trace_directory(trace_dir, args.poll_interval)
 
     try:

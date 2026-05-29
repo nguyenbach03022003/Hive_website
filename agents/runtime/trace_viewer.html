@@ -1,0 +1,840 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HIVE_WEB Trace Viewer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --bg0: #0d1117; --bg1: #141b27; --bg2: #1c2438; --bg3: #243044;
+  --border: rgba(99,136,200,0.18); --border-h: rgba(99,136,200,0.4);
+  --accent: #4f8ef7; --accent2: #7bc8a4; --amber: #f5c842; --coral: #f07a5a;
+  --muted: #6b7a99; --text: #cdd6f4; --text-dim: #8899b8; --text-bright: #e8edf8;
+  --match-bg: rgba(245,200,66,0.22); --match-act: rgba(240,122,90,0.45);
+  --mono: 'JetBrains Mono', 'Fira Code', monospace;
+  --sans: 'IBM Plex Sans', system-ui, sans-serif;
+  --r: 6px; --rlg: 10px;
+  --sb: rgba(99,136,200,0.22);
+}
+html, body { height: 100%; background: var(--bg0); color: var(--text); font-family: var(--sans); font-size: 13px; overflow: hidden; }
+
+/* ── scrollbars ── */
+::-webkit-scrollbar { width: 4px; height: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--sb); border-radius: 2px; }
+
+/* ── layout ── */
+.app { display: flex; flex-direction: column; height: 100vh; }
+
+/* ── toolbar ── */
+.toolbar {
+  display: flex; align-items: center; gap: 10px; padding: 8px 16px;
+  background: var(--bg1); border-bottom: 0.5px solid var(--border);
+  flex-shrink: 0; flex-wrap: wrap;
+}
+.brand { font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--accent); letter-spacing: .08em; display: flex; align-items: center; gap: 6px; white-space: nowrap; user-select: none; }
+.brand-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent2); flex-shrink: 0; }
+.sep { width: 0.5px; height: 18px; background: var(--border); flex-shrink: 0; }
+.tb-label { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.tb-input, .tb-select {
+  background: var(--bg2); border: 0.5px solid var(--border); color: var(--text);
+  font-family: var(--sans); font-size: 12px; padding: 4px 9px; border-radius: var(--r);
+  outline: none; transition: border-color .15s;
+}
+.tb-input:focus, .tb-select:focus { border-color: var(--accent); }
+#search-input { width: 200px; }
+.tb-select { cursor: pointer; appearance: none; padding-right: 22px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%236b7a99'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 7px center; }
+.btn {
+  background: var(--bg3); border: 0.5px solid var(--border); color: var(--text-dim);
+  font-family: var(--sans); font-size: 11px; font-weight: 500; padding: 4px 11px;
+  border-radius: var(--r); cursor: pointer; transition: border-color .15s, background .15s, color .15s; white-space: nowrap;
+}
+.btn:hover { border-color: var(--accent); color: var(--text); }
+.btn.on { border-color: var(--accent2); color: var(--accent2); background: rgba(123,200,164,.08); }
+.status-area { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--accent2); animation: pulse 2s infinite; flex-shrink: 0; }
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }
+#status-txt { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+
+/* ── panes ── */
+.panes { display: flex; flex: 1; overflow: hidden; }
+
+.pane { display: flex; flex-direction: column; }
+.pane-runs  { width: 270px; flex-shrink: 0; border-right: 0.5px solid var(--border); background: var(--bg1); }
+.pane-calls { width: 230px; flex-shrink: 0; border-right: 0.5px solid var(--border); background: var(--bg1); }
+.pane-detail { flex: 1; overflow: hidden; }
+
+.pane-hdr {
+  padding: 8px 12px 6px; border-bottom: 0.5px solid var(--border); flex-shrink: 0;
+  font-family: var(--mono); font-size: 10px; font-weight: 600; color: var(--accent);
+  letter-spacing: .1em; text-transform: uppercase; display: flex; justify-content: space-between; align-items: center;
+}
+.pane-hdr-count { font-weight: 400; color: var(--muted); }
+.list-wrap { flex: 1; overflow-y: auto; }
+
+/* ── run items ── */
+.run-item {
+  padding: 9px 12px; border-bottom: 0.5px solid rgba(99,136,200,.07);
+  cursor: pointer; transition: background .1s; border-left: 2px solid transparent;
+}
+.run-item:hover { background: var(--bg2); }
+.run-item.sel { background: rgba(79,142,247,.09); border-left-color: var(--accent); padding-left: 10px; }
+.ri-top { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; }
+.ri-time { font-size: 10px; color: var(--muted); font-family: var(--mono); margin-left: auto; white-space: nowrap; }
+.ri-target { font-size: 11.5px; color: var(--text-bright); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ri-meta { display: flex; gap: 7px; font-size: 10px; color: var(--muted); font-family: var(--mono); margin-top: 3px; flex-wrap: wrap; }
+.ri-meta span { display: flex; align-items: center; gap: 2px; }
+.c-ok { color: var(--accent2); } .c-pend { color: var(--amber); }
+
+/* ── agent badges ── */
+.badge { font-family: var(--mono); font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 3px; white-space: nowrap; }
+.b-doc   { background: rgba(79,142,247,.15);  color: #8ab4f8; }
+.b-code  { background: rgba(245,200,66,.12);  color: #f5c842; }
+.b-pr    { background: rgba(123,200,164,.12); color: #7bc8a4; }
+.b-bee   { background: rgba(240,122,90,.12);  color: #f07a5a; }
+.b-other { background: rgba(99,136,200,.12);  color: var(--text-dim); }
+
+/* ── call items ── */
+.call-item {
+  padding: 8px 12px; border-bottom: 0.5px solid rgba(99,136,200,.07);
+  cursor: pointer; transition: background .1s; border-left: 2px solid transparent;
+}
+.call-item:hover { background: var(--bg2); }
+.call-item.sel { background: rgba(79,142,247,.09); border-left-color: var(--accent); padding-left: 10px; }
+.ci-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.ci-num { font-family: var(--mono); font-size: 10px; color: var(--accent); font-weight: 600; }
+.ci-model { font-size: 10px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 120px; }
+.chips { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
+.chip { font-family: var(--mono); font-size: 9px; padding: 1px 5px; border-radius: 3px; }
+.chip-req  { background: rgba(79,142,247,.15);  color: #8ab4f8; }
+.chip-resp { background: rgba(123,200,164,.12); color: #7bc8a4; }
+.chip-pend { background: rgba(240,122,90,.12);  color: #f07a5a; }
+.chip-tok  { background: rgba(99,136,200,.1);   color: var(--muted); }
+.chip-dur  { background: rgba(245,200,66,.1);   color: var(--amber); }
+
+/* ── detail pane ── */
+.detail-meta {
+  padding: 7px 14px; border-bottom: 0.5px solid var(--border); flex-shrink: 0;
+  font-size: 10px; font-family: var(--mono); color: var(--muted);
+  display: flex; gap: 14px; flex-wrap: wrap; align-items: center; background: var(--bg1);
+}
+.detail-meta b { color: var(--text-dim); font-weight: 500; }
+.tab-bar {
+  display: flex; background: var(--bg1); border-bottom: 0.5px solid var(--border); flex-shrink: 0;
+}
+.tab-btn {
+  padding: 7px 16px; font-family: var(--mono); font-size: 11px; font-weight: 500;
+  color: var(--muted); cursor: pointer; border: none; background: transparent;
+  border-bottom: 2px solid transparent; transition: color .15s, border-color .15s;
+  letter-spacing: .04em;
+}
+.tab-btn:hover { color: var(--text); }
+.tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+.find-bar {
+  display: flex; align-items: center; gap: 8px; padding: 5px 14px;
+  border-bottom: 0.5px solid var(--border); flex-shrink: 0; background: var(--bg1);
+}
+.find-bar input {
+  background: var(--bg2); border: 0.5px solid var(--border); color: var(--text);
+  font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: var(--r);
+  outline: none; width: 170px; transition: border-color .15s;
+}
+.find-bar input:focus { border-color: var(--accent); }
+.fnav button {
+  background: var(--bg3); border: 0.5px solid var(--border); color: var(--muted);
+  font-size: 11px; padding: 2px 8px; border-radius: 4px; cursor: pointer; font-family: var(--mono);
+  transition: color .1s, border-color .1s;
+}
+.fnav button:hover { color: var(--text); border-color: var(--accent); }
+#find-status { font-family: var(--mono); font-size: 10px; color: var(--muted); margin-left: auto; }
+#copy-btn {
+  background: var(--bg3); border: 0.5px solid var(--border); color: var(--muted);
+  font-family: var(--mono); font-size: 10px; padding: 2px 9px; border-radius: 4px;
+  cursor: pointer; transition: color .15s, border-color .15s; margin-left: 6px;
+}
+#copy-btn:hover { color: var(--accent2); border-color: var(--accent2); }
+#copy-btn.copied { color: var(--accent2); border-color: var(--accent2); }
+
+.panel-wrap { flex: 1; overflow: hidden; position: relative; }
+.panel { display: none; width: 100%; height: 100%; }
+.panel.active { display: flex; flex-direction: column; }
+
+/* text panels */
+.code-view {
+  flex: 1; overflow-y: auto; font-family: var(--mono); font-size: 11.5px;
+  line-height: 1.65; color: var(--text); padding: 14px 18px; white-space: pre-wrap;
+  word-break: break-all; outline: none;
+}
+mark.hl  { background: var(--match-bg); border-radius: 2px; color: inherit; }
+mark.hla { background: var(--match-act); border-radius: 2px; color: inherit; }
+
+/* preview panel */
+.preview-wrap { flex: 1; overflow-y: auto; padding: 4px 0 16px; }
+.sec-lbl {
+  font-family: var(--mono); font-size: 10px; font-weight: 600; color: var(--accent);
+  letter-spacing: .1em; text-transform: uppercase; padding: 12px 16px 4px;
+}
+.field { display: grid; grid-template-columns: 130px 1fr; gap: 0 8px; padding: 3px 16px; }
+.fk { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+.fv { font-family: var(--mono); font-size: 11px; color: var(--text-bright); word-break: break-all; }
+.fv.num { color: var(--amber); }
+.fv.cod { color: #8ab4f8; }
+.divider { height: 0.5px; background: var(--border); margin: 8px 16px; }
+.pblock {
+  background: var(--bg2); border: 0.5px solid var(--border); border-radius: var(--r);
+  margin: 8px 14px; padding: 10px 13px;
+}
+.pblock-title {
+  font-family: var(--mono); font-size: 9px; font-weight: 600; color: var(--accent);
+  letter-spacing: .12em; text-transform: uppercase; margin-bottom: 6px;
+  display: flex; justify-content: space-between;
+}
+.pblock-title span { color: var(--muted); font-weight: 400; }
+.pblock-body {
+  font-family: var(--mono); font-size: 11px; color: var(--text);
+  line-height: 1.6; white-space: pre-wrap; word-break: break-all;
+  max-height: 220px; overflow-y: auto;
+}
+.pblock-body::-webkit-scrollbar { width: 3px; }
+
+/* empty / drop zone */
+.empty {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  height: 100%; gap: 12px; color: var(--muted); user-select: none;
+}
+.empty-icon { font-size: 32px; opacity: .25; }
+.empty-txt  { font-family: var(--mono); font-size: 11px; }
+
+/* drop overlay */
+#drop-overlay {
+  display: none; position: fixed; inset: 0; z-index: 999;
+  background: rgba(13,17,23,.88); border: 2px dashed var(--accent);
+  border-radius: var(--rlg); align-items: center; justify-content: center;
+  flex-direction: column; gap: 12px; pointer-events: none;
+}
+#drop-overlay.show { display: flex; }
+#drop-overlay .drop-icon { font-size: 48px; color: var(--accent); opacity: .7; }
+#drop-overlay .drop-txt  { font-family: var(--mono); font-size: 14px; color: var(--accent); }
+
+/* load-bar */
+#load-notice {
+  display: none; background: rgba(79,142,247,.12); border-bottom: 0.5px solid rgba(79,142,247,.3);
+  padding: 5px 16px; font-family: var(--mono); font-size: 11px; color: var(--accent);
+  text-align: center; flex-shrink: 0;
+}
+#load-notice.show { display: block; }
+</style>
+</head>
+<body>
+
+<div id="drop-overlay">
+  <div class="drop-icon">⬇</div>
+  <div class="drop-txt">thả file JSON trace vào đây</div>
+</div>
+
+<div class="app">
+  <div id="load-notice">
+    📂 Chưa có dữ liệu thực — đang hiển thị dữ liệu mẫu. Kéo thả file <code>*_manifest.json</code> / <code>*_request.json</code> / <code>*_response.json</code> vào cửa sổ này để tải trace thật.
+  </div>
+
+  <div class="toolbar">
+    <div class="brand"><span class="brand-dot"></span>HIVE_WEB TRACE</div>
+    <div class="sep"></div>
+    <span class="tb-label">search</span>
+    <input class="tb-input" id="search-input" type="text" placeholder="lọc runs…" oninput="filterRuns()">
+    <span class="tb-label">agent</span>
+    <select class="tb-select" id="agent-sel" onchange="filterRuns()">
+      <option>All</option><option>doc</option><option>pr</option><option>code</option>
+      <option>coding_agent</option><option>bee_agent</option>
+    </select>
+    <span class="tb-label">scope</span>
+    <select class="tb-select" id="scope-sel" onchange="filterRuns()">
+      <option>All</option><option>Manifest</option><option>Prompt</option><option>Response</option>
+    </select>
+    <div class="sep"></div>
+    <button class="btn on" id="auto-btn" onclick="toggleAuto()">⬤ auto</button>
+    <button class="btn" onclick="doRefresh()">↺ refresh</button>
+    <button class="btn" onclick="document.getElementById('file-input').click()">📂 load files</button>
+    <input type="file" id="file-input" multiple accept=".json" style="display:none" onchange="loadFiles(this.files)">
+    <div class="status-area">
+      <span class="pulse" id="pulse-dot"></span>
+      <span id="status-txt">watching traces</span>
+    </div>
+  </div>
+
+  <div class="panes">
+    <!-- Runs -->
+    <div class="pane pane-runs">
+      <div class="pane-hdr">Trace Runs<span class="pane-hdr-count" id="run-count">0 runs</span></div>
+      <div class="list-wrap" id="run-list"></div>
+    </div>
+
+    <!-- Calls -->
+    <div class="pane pane-calls">
+      <div class="pane-hdr">Calls<span class="pane-hdr-count" id="call-count"></span></div>
+      <div class="list-wrap" id="call-list"></div>
+    </div>
+
+    <!-- Detail -->
+    <div class="pane pane-detail">
+      <div class="detail-meta" id="detail-meta"><span>không có run nào được chọn</span></div>
+      <div class="tab-bar">
+        <button class="tab-btn active" onclick="switchTab('manifest')">manifest</button>
+        <button class="tab-btn" onclick="switchTab('request')">request</button>
+        <button class="tab-btn" onclick="switchTab('response')">response</button>
+        <button class="tab-btn" onclick="switchTab('preview')">preview</button>
+      </div>
+      <div class="find-bar">
+        <span class="tb-label">find</span>
+        <input type="text" id="find-input" placeholder="tìm trong panel…" oninput="doFind()">
+        <div class="fnav">
+          <button onclick="stepFind(-1)" title="Prev">▲</button>
+          <button onclick="stepFind(1)"  title="Next">▼</button>
+        </div>
+        <span id="find-status"></span>
+        <button id="copy-btn" onclick="copyPanel()">⎘ copy</button>
+      </div>
+      <div class="panel-wrap">
+        <div class="panel active" id="panel-manifest">
+          <div class="code-view" id="cv-manifest" tabindex="0"></div>
+        </div>
+        <div class="panel" id="panel-request">
+          <div class="code-view" id="cv-request" tabindex="0"></div>
+        </div>
+        <div class="panel" id="panel-response">
+          <div class="code-view" id="cv-response" tabindex="0"></div>
+        </div>
+        <div class="panel" id="panel-preview">
+          <div class="preview-wrap" id="preview-wrap"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ─────────────────────────────────────────────
+   SAMPLE DATA (used when no real files loaded)
+───────────────────────────────────────────── */
+const SAMPLE_RUNS = [
+  { run_id:"20250529T082314_doc_a1b2c3d4",
+    manifest:{run_id:"20250529T082314_doc_a1b2c3d4",agent:"doc",target_file:"src/services/UserService.ts",mode:"live",engine:"classic",started_at_utc:"2025-05-29T08:23:14Z"},
+    calls:[
+      { call_index:1,
+        request:{run_id:"20250529T082314_doc_a1b2c3d4",call_index:1,phase:"request",timestamp_utc:"2025-05-29T08:23:14Z",agent:"doc",target_file:"src/services/UserService.ts",mode:"live",engine:"classic",model:"claude-opus-4-5",temperature:0.1,token_estimate:1820,system_prompt:"You are a documentation agent. Your task is to generate comprehensive JSDoc comments for TypeScript files.",user_message:"Generate JSDoc documentation for UserService.ts:\n\nexport class UserService {\n  async createUser(email: string, name: string): Promise<User> {\n    const existing = await this.db.findByEmail(email);\n    if (existing) throw new UserExistsError(email);\n    return this.db.create({ email, name, createdAt: new Date() });\n  }\n}"},
+        response:{run_id:"20250529T082314_doc_a1b2c3d4",call_index:1,phase:"response",timestamp_utc:"2025-05-29T08:23:21Z",agent:"doc",target_file:"src/services/UserService.ts",mode:"live",engine:"classic",model:"claude-opus-4-5",temperature:0.1,duration_ms:6840,token_estimate:512,response_text:"/**\n * Service layer for user management operations.\n */\nexport class UserService {\n  /**\n   * Creates a new user account.\n   * @param email - Unique email address.\n   * @returns The newly created User record.\n   * @throws {UserExistsError} If the email is already registered.\n   */\n  async createUser(email: string, name: string): Promise<User> { ... }\n}"}
+      },
+      { call_index:2,
+        request:{run_id:"20250529T082314_doc_a1b2c3d4",call_index:2,phase:"request",timestamp_utc:"2025-05-29T08:23:22Z",agent:"doc",target_file:"src/services/UserService.ts",mode:"live",engine:"classic",model:"claude-opus-4-5",temperature:0.1,token_estimate:980,system_prompt:"You are a documentation agent.",user_message:"Now generate @example blocks and edge-case notes for each method."},
+        response:{run_id:"20250529T082314_doc_a1b2c3d4",call_index:2,phase:"response",timestamp_utc:"2025-05-29T08:23:28Z",agent:"doc",target_file:"src/services/UserService.ts",mode:"live",engine:"classic",model:"claude-opus-4-5",temperature:0.1,duration_ms:5120,token_estimate:348,response_text:"@example\nconst user = await userService.createUser('alice@example.com', 'Alice');\n\ntry {\n  await userService.createUser('alice@example.com', 'Alice 2');\n} catch (e) {\n  if (e instanceof UserExistsError) console.error('Email taken');\n}"}
+      }
+    ]
+  },
+  { run_id:"20250529T091500_code_x9y8z7w6",
+    manifest:{run_id:"20250529T091500_code_x9y8z7w6",agent:"coding_agent",target_file:"lib/parser/json_parser.py",mode:"live",engine:"langgraph",started_at_utc:"2025-05-29T09:15:00Z"},
+    calls:[
+      { call_index:1,
+        request:{run_id:"20250529T091500_code_x9y8z7w6",call_index:1,phase:"request",timestamp_utc:"2025-05-29T09:15:00Z",agent:"coding_agent",target_file:"lib/parser/json_parser.py",mode:"live",engine:"langgraph",model:"claude-sonnet-4-20250514",temperature:0.3,token_estimate:2400,system_prompt:"You are an expert Python developer. Analyze and refactor for clarity, performance, PEP 8 compliance.",user_message:"Refactor json_parser.py. Current O(n²) tokenizer loop and missing unicode escape error handling."},
+        response:{run_id:"20250529T091500_code_x9y8z7w6",call_index:1,phase:"response",timestamp_utc:"2025-05-29T09:15:09Z",agent:"coding_agent",target_file:"lib/parser/json_parser.py",mode:"live",engine:"langgraph",model:"claude-sonnet-4-20250514",temperature:0.3,duration_ms:8950,token_estimate:740,response_text:"def _tokenize(self, source: str) -> Iterator[Token]:\n    \"\"\"O(n) single-pass state machine tokenizer.\"\"\"\n    pos = 0\n    while pos < len(source):\n        ch = source[pos]\n        if ch in _WHITESPACE:\n            pos += 1\n            continue\n        yield Token(kind, value, pos)"}
+      }
+    ]
+  },
+  { run_id:"20250528T163400_pr_m3n4o5p6",
+    manifest:{run_id:"20250528T163400_pr_m3n4o5p6",agent:"pr",target_file:"feat/auth-refresh-tokens.diff",mode:"live",engine:"classic",started_at_utc:"2025-05-28T16:34:00Z"},
+    calls:[
+      { call_index:1,
+        request:{run_id:"20250528T163400_pr_m3n4o5p6",call_index:1,phase:"request",timestamp_utc:"2025-05-28T16:34:00Z",agent:"pr",target_file:"feat/auth-refresh-tokens.diff",mode:"live",engine:"classic",model:"claude-opus-4-5",temperature:0.2,token_estimate:3200,system_prompt:"You are a senior code reviewer. Write a concise but thorough PR description.",user_message:"Write PR description for the auth refresh token implementation diff."},
+        response:{run_id:"20250528T163400_pr_m3n4o5p6",call_index:1,phase:"response",timestamp_utc:"2025-05-28T16:34:11Z",agent:"pr",target_file:"feat/auth-refresh-tokens.diff",mode:"live",engine:"classic",model:"claude-opus-4-5",temperature:0.2,duration_ms:10230,token_estimate:620,response_text:"## Auth Refresh Token Implementation\n\n### What changed\nAdds JWT refresh token support. Access tokens expire after 15 min; refresh tokens last 7 days.\n\n### Why\nFixes forced re-login every 15 minutes (issue #412).\n\n### Testing\n- Unit tests: token issuance, rotation, revocation\n- Integration: full refresh flow\n- Load: 10k concurrent refresh requests"}
+      }
+    ]
+  },
+  { run_id:"20250528T110000_bee_q1r2s3t4",
+    manifest:{run_id:"20250528T110000_bee_q1r2s3t4",agent:"bee_agent",target_file:"api/routes/health.go",mode:"fixture",engine:"classic",started_at_utc:"2025-05-28T11:00:00Z"},
+    calls:[
+      { call_index:1,
+        request:{run_id:"20250528T110000_bee_q1r2s3t4",call_index:1,phase:"request",timestamp_utc:"2025-05-28T11:00:00Z",agent:"bee_agent",target_file:"api/routes/health.go",mode:"fixture",engine:"classic",model:"claude-haiku-4-5",temperature:0.0,token_estimate:890,system_prompt:"You are a Go developer assistant.",user_message:"Add structured logging to the health check endpoint. Use zerolog."},
+        response:null
+      }
+    ]
+  }
+];
+
+/* ─────────────────────────────────────────────
+   STATE
+───────────────────────────────────────────── */
+let RUNS = [...SAMPLE_RUNS];
+let usingSample = true;
+let filteredRuns = [...RUNS];
+let selectedRunId = null;
+let selectedCallIdx = null;
+let currentTab = 'manifest';
+let autoOn = true;
+let findMatches = [];
+let findIdx = -1;
+const SERVER_API = location.protocol === 'http:' || location.protocol === 'https:' ? '/api/traces' : null;
+let serverPollMs = 1000;
+
+/* ─────────────────────────────────────────────
+   FILE LOADING (drag-and-drop + button)
+───────────────────────────────────────────── */
+const fileStore = {}; // path-like key → parsed JSON
+
+function loadFiles(files) {
+  const arr = Array.from(files);
+  arr.forEach(f => {
+    const reader = new FileReader();
+    reader.onload = e => {
+      try {
+        const json = JSON.parse(e.target.result);
+        fileStore[f.name] = json;
+        mergeFileIntoRuns(f.name, json);
+        if (usingSample) {
+          usingSample = false;
+          RUNS = [];
+          document.getElementById('load-notice').classList.remove('show');
+        }
+        // re-merge all
+        RUNS = buildRunsFromStore();
+        filterRuns();
+        setStatus(`${Object.keys(fileStore).length} files loaded`);
+      } catch(err) {
+        setStatus(`⚠ ${f.name}: invalid JSON`);
+      }
+    };
+    reader.readAsText(f);
+  });
+}
+
+function mergeFileIntoRuns(name, json) { /* handled in buildRunsFromStore */ }
+
+function buildRunsFromStore() {
+  const runs = {};
+  Object.entries(fileStore).forEach(([name, payload]) => {
+    if (!payload || typeof payload !== 'object') return;
+    if (name.endsWith('_manifest.json')) {
+      const rid = String(payload.run_id||'').trim();
+      if (!rid) return;
+      runs[rid] = runs[rid] || { run_id: rid, manifest: {}, calls: {} };
+      runs[rid].manifest = payload;
+    } else if (name.endsWith('_request.json') || name.endsWith('_response.json')) {
+      const rid = String(payload.run_id||'').trim();
+      if (!rid) return;
+      runs[rid] = runs[rid] || { run_id: rid, manifest: {}, calls: {} };
+      const ci = parseInt(payload.call_index||0);
+      if (ci <= 0) return;
+      runs[rid].calls[ci] = runs[rid].calls[ci] || { call_index: ci, request: null, response: null };
+      const phase = String(payload.phase||'').toLowerCase();
+      if (phase === 'request')  runs[rid].calls[ci].request  = payload;
+      if (phase === 'response') runs[rid].calls[ci].response = payload;
+    }
+  });
+  const items = Object.values(runs).map(run => {
+    const callItems = Object.keys(run.calls).sort((a,b)=>+a-+b).map(k=>run.calls[k]);
+    const manifest = run.manifest && Object.keys(run.manifest).length
+      ? run.manifest
+      : (() => {
+          const r = callItems.find(c=>c.request)?.request||{};
+          return { run_id: run.run_id, agent: r.agent||'', target_file: r.target_file||'', mode: r.mode||'', engine: r.engine||'', started_at_utc: r.timestamp_utc||'' };
+        })();
+    const started = manifest.started_at_utc || callItems.find(c=>c.request?.timestamp_utc)?.request?.timestamp_utc || '';
+    return { run_id: run.run_id, manifest, calls: callItems, started_at_utc: started };
+  });
+  items.sort((a,b) => {
+    const ta = a.started_at_utc ? new Date(a.started_at_utc) : 0;
+    const tb = b.started_at_utc ? new Date(b.started_at_utc) : 0;
+    return tb - ta;
+  });
+  return items;
+}
+
+async function fetchServerRuns(forceStatus=false) {
+  if (!SERVER_API) return false;
+  try {
+    const res = await fetch(SERVER_API, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const payload = await res.json();
+    RUNS = Array.isArray(payload.runs) ? payload.runs : [];
+    if (typeof payload.poll_interval === 'number') serverPollMs = Math.max(250, payload.poll_interval * 1000);
+    usingSample = false;
+    document.getElementById('load-notice').classList.remove('show');
+    filterRuns();
+    if (!selectedRunId && filteredRuns.length) selectRun(filteredRuns[0].run_id);
+    const when = payload.generated_at_utc ? new Date(payload.generated_at_utc).toLocaleTimeString() : new Date().toLocaleTimeString();
+    setStatus(`${filteredRuns.length} runs | ${when} | ${payload.trace_dir || 'trace dir'}`);
+    return true;
+  } catch (err) {
+    if (forceStatus) setStatus(`server refresh failed: ${err.message}`);
+    return false;
+  }
+}
+
+/* ─────────────────────────────────────────────
+   DRAG AND DROP
+───────────────────────────────────────────── */
+const overlay = document.getElementById('drop-overlay');
+document.addEventListener('dragenter', e => { if ([...e.dataTransfer.types].includes('Files')) overlay.classList.add('show'); });
+document.addEventListener('dragleave', e => { if (e.relatedTarget === null) overlay.classList.remove('show'); });
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => {
+  e.preventDefault(); overlay.classList.remove('show');
+  if (e.dataTransfer.files.length) loadFiles(e.dataTransfer.files);
+});
+
+/* ─────────────────────────────────────────────
+   HELPERS
+───────────────────────────────────────────── */
+function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function fmtTime(ts) {
+  if (!ts) return '—';
+  try { return new Date(ts).toLocaleString('vi-VN',{hour:'2-digit',minute:'2-digit',second:'2-digit',day:'2-digit',month:'2-digit'}); }
+  catch(e) { return String(ts).slice(0,16).replace('T',' '); }
+}
+function totalDur(run) { return (run.calls||[]).reduce((s,c)=>s+(c.response?.duration_ms||0),0); }
+function completionRatio(run) {
+  const calls=run.calls||[];
+  return `${calls.filter(c=>c.response).length}/${calls.length}`;
+}
+function estTok(s) { return s ? Math.max(1,Math.round(String(s).length/4)) : 0; }
+function reqTok(p) { return p?.token_estimate || (estTok(p?.system_prompt)+estTok(p?.user_message)); }
+function respTok(p) { return p?.token_estimate || estTok(p?.response_text); }
+function totalReqTok(run) { return (run.calls||[]).reduce((s,c)=>s+reqTok(c.request||{}),0); }
+function totalRespTok(run) { return (run.calls||[]).reduce((s,c)=>s+respTok(c.response||{}),0); }
+function badgeClass(a) {
+  if (a==='doc') return 'b-doc';
+  if (a==='pr')  return 'b-pr';
+  if (a==='code'||a==='coding_agent') return 'b-code';
+  if (a==='bee_agent') return 'b-bee';
+  return 'b-other';
+}
+function setStatus(txt) { document.getElementById('status-txt').textContent = txt; }
+
+/* ─────────────────────────────────────────────
+   RENDER
+───────────────────────────────────────────── */
+function renderRunList() {
+  const el = document.getElementById('run-list');
+  el.innerHTML = '';
+  if (!filteredRuns.length) {
+    el.innerHTML = '<div class="empty" style="padding-top:40px"><div class="empty-icon">◌</div><div class="empty-txt">nenhum run encontrado</div></div>';
+    document.getElementById('run-count').textContent = '0 runs';
+    return;
+  }
+  filteredRuns.forEach(run => {
+    const m = run.manifest||{};
+    const agent = m.agent||'?';
+    const allDone = completionRatio(run).split('/')[0] === completionRatio(run).split('/')[1];
+    const dur = totalDur(run);
+    const target = String(m.target_file||'').split(/[/\\]/).pop() || m.target_file || '[unknown]';
+    const div = document.createElement('div');
+    div.className = 'run-item' + (run.run_id===selectedRunId?' sel':'');
+    div.innerHTML = `
+      <div class="ri-top">
+        <span class="badge ${badgeClass(agent)}">${agent}</span>
+        <span class="ri-time">${fmtTime(run.started_at_utc)}</span>
+      </div>
+      <div class="ri-target" title="${esc(m.target_file||'')}">${esc(target)}</div>
+      <div class="ri-meta">
+        <span>${run.calls.length} calls</span>
+        <span class="${allDone?'c-ok':'c-pend'}">✓ ${completionRatio(run)}</span>
+        <span>${totalReqTok(run)}→${totalRespTok(run)} tok</span>
+        ${dur?`<span>${dur}ms</span>`:''}
+        ${m.mode?`<span style="color:var(--muted)">${esc(m.mode)}</span>`:''}
+      </div>`;
+    div.onclick = () => selectRun(run.run_id);
+    el.appendChild(div);
+  });
+  document.getElementById('run-count').textContent = `${filteredRuns.length} run${filteredRuns.length!==1?'s':''}`;
+}
+
+function renderCallList() {
+  const el = document.getElementById('call-list');
+  el.innerHTML = '';
+  const run = filteredRuns.find(r=>r.run_id===selectedRunId);
+  if (!run) { document.getElementById('call-count').textContent=''; return; }
+  (run.calls||[]).forEach(call => {
+    const req  = call.request||{};
+    const resp = call.response||{};
+    const model = (req.model||resp.model||'—').replace('claude-','').slice(0,20);
+    const div = document.createElement('div');
+    div.className = 'call-item' + (call.call_index===selectedCallIdx?' sel':'');
+    div.innerHTML = `
+      <div class="ci-top">
+        <span class="ci-num">call #${call.call_index}</span>
+        <span class="ci-model" title="${esc(req.model||resp.model||'')}">${esc(model)}</span>
+      </div>
+      <div class="chips">
+        ${req.phase  ? '<span class="chip chip-req">REQ</span>' :''}
+        ${resp.phase ? '<span class="chip chip-resp">RESP</span>':'<span class="chip chip-pend">PENDING</span>'}
+        <span class="chip chip-tok">${reqTok(req)}/${respTok(resp)}</span>
+        ${resp.duration_ms!=null?`<span class="chip chip-dur">${resp.duration_ms}ms</span>`:''}
+      </div>`;
+    div.onclick = () => selectCall(call.call_index);
+    el.appendChild(div);
+  });
+  document.getElementById('call-count').textContent = `${run.calls.length} total`;
+}
+
+function renderDetailMeta() {
+  const run = filteredRuns.find(r=>r.run_id===selectedRunId);
+  const el = document.getElementById('detail-meta');
+  if (!run) { el.innerHTML='<span>không có run nào được chọn</span>'; return; }
+  const calls = run.calls||[];
+  el.innerHTML = `
+    <span><b>started</b> ${fmtTime(run.started_at_utc)}</span>
+    <span><b>calls</b> ${calls.length}</span>
+    <span><b>done</b> ${completionRatio(run)}</span>
+    <span><b>dur</b> ${totalDur(run)}ms</span>
+    <span><b>req tok</b> ${totalReqTok(run)}</span>
+    <span><b>resp tok</b> ${totalRespTok(run)}</span>
+    <span><b>engine</b> ${esc(run.manifest.engine||'—')}</span>
+    <span><b>run_id</b> ${esc(run.run_id)}</span>`;
+}
+
+function getSelectedCall() {
+  const run = filteredRuns.find(r=>r.run_id===selectedRunId);
+  if (!run) return null;
+  const calls = run.calls||[];
+  if (selectedCallIdx != null) return calls.find(c=>c.call_index===selectedCallIdx)||calls[0]||null;
+  return calls[0]||null;
+}
+
+function renderPanels() {
+  const run = filteredRuns.find(r=>r.run_id===selectedRunId);
+  if (!run) {
+    setCv('manifest',''); setCv('request',''); setCv('response','');
+    document.getElementById('preview-wrap').innerHTML=`<div class="empty"><div class="empty-icon">◈</div><div class="empty-txt">chọn một run để xem chi tiết</div></div>`;
+    return;
+  }
+  const call = getSelectedCall();
+  setCv('manifest', JSON.stringify(run.manifest, null, 2));
+  if (call) {
+    const reqMeta = {...(call.request||{})}; reqMeta.token_estimate = reqTok(reqMeta);
+    const respMeta = {...(call.response||{})};
+    if (respMeta && Object.keys(respMeta).length) respMeta.token_estimate = respTok(respMeta);
+    setCv('request',  JSON.stringify(reqMeta, null, 2));
+    setCv('response', Object.keys(respMeta).length ? JSON.stringify(respMeta, null, 2) : '[response not yet received]');
+    renderPreview(call);
+  } else {
+    setCv('request',''); setCv('response','');
+    document.getElementById('preview-wrap').innerHTML='<div class="empty"><div class="empty-txt">nenhum call selecionado</div></div>';
+  }
+  applyFind();
+}
+
+function setCv(key, txt) {
+  const el = document.getElementById('cv-'+key);
+  if (!el) return;
+  el._rawText = txt||'';
+  el.textContent = txt||'';
+}
+
+function renderPreview(call) {
+  const req  = call.request||{};
+  const resp = call.response||{};
+  const pw = document.getElementById('preview-wrap');
+  let h = '';
+  h += `<div class="sec-lbl">call #${call.call_index} — preview</div>`;
+  h += field('request tok', reqTok(req), 'num');
+  h += field('response tok', respTok(resp), 'num');
+  h += field('model', req.model||resp.model||'—', 'cod');
+  h += field('temperature', req.temperature!=null?req.temperature:'—', 'num');
+  if (resp.duration_ms!=null) h += field('duration', resp.duration_ms+'ms', 'num');
+  h += field('mode', req.mode||'—', '');
+  h += field('engine', req.engine||'—', '');
+  h += '<div class="divider"></div>';
+  if (req.user_message) {
+    h += pblock('user message', reqTok(req)+' tok', esc(req.user_message));
+  }
+  if (req.system_prompt) {
+    const sysShort = req.system_prompt.length > 500 ? req.system_prompt.slice(0,500)+'…' : req.system_prompt;
+    h += pblock('system prompt', '', esc(sysShort));
+  }
+  if (resp.response_text) {
+    h += pblock('response text', respTok(resp)+' tok', esc(resp.response_text));
+  } else {
+    h += `<div class="pblock"><div class="pblock-title" style="color:var(--coral)">response<span></span></div><div class="pblock-body" style="color:var(--muted)">[response not yet received]</div></div>`;
+  }
+  pw.innerHTML = h;
+}
+
+function field(k, v, cls) {
+  return `<div class="field"><span class="fk">${esc(k)}</span><span class="fv ${cls}">${esc(String(v))}</span></div>`;
+}
+function pblock(title, subtitle, bodyHtml) {
+  return `<div class="pblock"><div class="pblock-title">${esc(title)}<span>${esc(subtitle)}</span></div><div class="pblock-body">${bodyHtml}</div></div>`;
+}
+
+/* ─────────────────────────────────────────────
+   INTERACTION
+───────────────────────────────────────────── */
+function selectRun(id) {
+  selectedRunId = id; selectedCallIdx = null;
+  renderRunList(); renderCallList(); renderDetailMeta(); renderPanels();
+}
+function selectCall(idx) {
+  selectedCallIdx = idx;
+  renderCallList(); renderPanels();
+}
+
+function switchTab(tab) {
+  currentTab = tab;
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.textContent===tab));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id==='panel-'+tab));
+  findMatches=[]; findIdx=-1;
+  document.getElementById('find-status').textContent='';
+  document.getElementById('find-input').value='';
+  applyFind();
+}
+
+function filterRuns() {
+  const q      = document.getElementById('search-input').value.trim().toLowerCase();
+  const agent  = document.getElementById('agent-sel').value;
+  const scope  = document.getElementById('scope-sel').value;
+  filteredRuns = RUNS.filter(run => {
+    if (agent!=='All' && (run.manifest.agent||'')!==agent) return false;
+    if (!q) return true;
+    let hay='';
+    if (scope==='Manifest')  hay = JSON.stringify(run.manifest).toLowerCase();
+    else if (scope==='Prompt')   hay = (run.calls||[]).map(c=>((c.request?.user_message||'')+' '+(c.request?.system_prompt||''))).join(' ').toLowerCase();
+    else if (scope==='Response') hay = (run.calls||[]).map(c=>(c.response?.response_text||'')).join(' ').toLowerCase();
+    else hay = JSON.stringify(run).toLowerCase();
+    return q.split(/\s+/).every(t=>hay.includes(t));
+  });
+  if (!filteredRuns.find(r=>r.run_id===selectedRunId)) { selectedRunId=null; selectedCallIdx=null; }
+  renderRunList(); renderCallList(); renderDetailMeta(); renderPanels();
+  setStatus(`${filteredRuns.length} runs shown`);
+}
+
+function doRefresh() {
+  if (SERVER_API) {
+    fetchServerRuns(true);
+    return;
+  }
+  filterRuns();
+  setStatus(`refreshed ${new Date().toLocaleTimeString('vi-VN')}`);
+}
+
+function toggleAuto() {
+  autoOn = !autoOn;
+  const btn = document.getElementById('auto-btn');
+  btn.classList.toggle('on', autoOn);
+  btn.textContent = autoOn ? '⬤ auto' : '○ auto';
+  document.getElementById('pulse-dot').style.animationPlayState = autoOn ? 'running' : 'paused';
+}
+
+/* ─────────────────────────────────────────────
+   FIND IN PANEL
+───────────────────────────────────────────── */
+function currentCv() {
+  if (currentTab==='preview') return null;
+  return document.getElementById('cv-'+currentTab);
+}
+
+function applyFind() {
+  const cv = currentCv();
+  if (!cv) { document.getElementById('find-status').textContent=''; return; }
+  const q = document.getElementById('find-input').value.trim().toLowerCase();
+  const raw = cv._rawText || cv.textContent;
+  if (!q) {
+    cv.textContent = raw;
+    document.getElementById('find-status').textContent='';
+    return;
+  }
+  const lower = raw.toLowerCase();
+  findMatches = [];
+  let pos = 0;
+  while (true) {
+    const i = lower.indexOf(q, pos);
+    if (i < 0) break;
+    findMatches.push(i);
+    pos = i + 1;
+  }
+  if (!findMatches.length) {
+    findIdx = -1;
+    cv.textContent = raw;
+    document.getElementById('find-status').textContent = '0 matches';
+    return;
+  }
+  if (findIdx < 0 || findIdx >= findMatches.length) findIdx = 0;
+  document.getElementById('find-status').textContent = `${findIdx+1} / ${findMatches.length}`;
+  let out = ''; let last = 0;
+  findMatches.forEach((start, i) => {
+    out += esc(raw.slice(last, start));
+    const cls = i === findIdx ? 'hla' : 'hl';
+    out += `<mark class="${cls}">${esc(raw.slice(start, start+q.length))}</mark>`;
+    last = start + q.length;
+  });
+  out += esc(raw.slice(last));
+  cv.innerHTML = out;
+  const active = cv.querySelector('mark.hla');
+  if (active) active.scrollIntoView({ block:'nearest' });
+}
+
+function doFind() { findMatches=[]; findIdx=-1; applyFind(); }
+
+function stepFind(dir) {
+  if (!findMatches.length) return;
+  findIdx = (findIdx + dir + findMatches.length) % findMatches.length;
+  document.getElementById('find-status').textContent = `${findIdx+1} / ${findMatches.length}`;
+  const cv = currentCv();
+  if (!cv) return;
+  cv.querySelectorAll('mark').forEach((m,i) => { m.className = i===findIdx?'hla':'hl'; });
+  const act = cv.querySelector('mark.hla');
+  if (act) act.scrollIntoView({ block:'nearest' });
+}
+
+function copyPanel() {
+  let txt='';
+  if (currentTab==='preview') {
+    txt = document.getElementById('preview-wrap').innerText;
+  } else {
+    const cv = currentCv();
+    txt = cv ? (cv._rawText || cv.textContent) : '';
+  }
+  navigator.clipboard.writeText(txt).catch(()=>{});
+  const btn = document.getElementById('copy-btn');
+  btn.textContent = '✓ copied'; btn.classList.add('copied');
+  setTimeout(() => { btn.textContent='⎘ copy'; btn.classList.remove('copied'); }, 1400);
+}
+
+/* keyboard shortcuts */
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey||e.metaKey) && e.key==='f') {
+    e.preventDefault();
+    document.getElementById('find-input').focus();
+  }
+  if (e.key==='F3'||((e.ctrlKey||e.metaKey) && e.key==='g')) {
+    e.preventDefault();
+    stepFind(e.shiftKey ? -1 : 1);
+  }
+  if (e.key==='Escape') {
+    document.getElementById('find-input').value='';
+    doFind();
+  }
+});
+
+/* ─────────────────────────────────────────────
+   INIT
+───────────────────────────────────────────── */
+async function initViewer() {
+  if (SERVER_API && await fetchServerRuns(true)) return;
+  document.getElementById('load-notice').classList.add('show');
+  filterRuns();
+  if (filteredRuns.length) selectRun(filteredRuns[0].run_id);
+}
+
+function scheduleServerPoll() {
+  setTimeout(async () => {
+    if (autoOn && SERVER_API) await fetchServerRuns(false);
+    scheduleServerPoll();
+  }, serverPollMs);
+}
+
+initViewer();
+scheduleServerPoll();
+</script>
+</body>
+</html>
