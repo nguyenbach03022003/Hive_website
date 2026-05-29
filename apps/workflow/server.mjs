@@ -5,11 +5,15 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFile, writeFile, mkdir, access, readdir } from "node:fs/promises";
 import { resolve, relative, dirname, basename } from "node:path";
+import Busboy from "busboy";
+import mammoth from "mammoth";
+import { PDFParse } from "pdf-parse";
 import { ensureDatabaseExists, execute, one, query, runSqlFile } from "../../shared/mysql.mjs";
 
 const execFileAsync = promisify(execFile);
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const RAW_DIR = resolve(ROOT, "workspace", "raw");
+const UPLOAD_DIR = resolve(ROOT, "workspace", "uploads");
 const DRAFT_DIR = resolve(ROOT, "workspace", "wiki", "private", "_draft");
 const QUESTION_DIR = resolve(ROOT, "workspace", "wiki", "private", "question_draft");
 const SYNTHESIS_DIR = resolve(ROOT, "workspace", "wiki", "synthesis");
@@ -49,12 +53,21 @@ function slugify(value) {
     .replace(/^-|-$/g, "") || "untitled";
 }
 
+function extnameLower(filename = "") {
+  const match = String(filename || "").match(/(\.[^.]+)$/);
+  return match ? match[1].toLowerCase() : "";
+}
+
 function parseScalar(value) {
   const clean = value.trim();
   if ((clean.startsWith("\"") && clean.endsWith("\"")) || (clean.startsWith("'") && clean.endsWith("'"))) {
     return clean.slice(1, -1);
   }
   return clean;
+}
+
+function decodeTextBuffer(buffer) {
+  return Buffer.from(buffer).toString("utf8").replace(/^\uFEFF/, "");
 }
 
 function parseFrontmatter(text) {
@@ -166,6 +179,29 @@ function deriveWikiPageBody(body) {
 
 function compactText(value = "") {
   return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+function normalizeExtractedMarkdown(value = "") {
+  return String(value || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\t/g, "  ")
+    .replace(/\u0000/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function buildExtractedMarkdown({ originalName, storedPath, extractedContent, extractorLabel, warnings = [] }) {
+  const stem = basename(String(originalName || "source"), extnameLower(originalName));
+  const title = stem.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim() || "Imported source";
+  const lines = [
+    `# ${title}`,
+    "",
+    `> Imported from \`${originalName}\` using ${extractorLabel}.`,
+  ];
+  if (storedPath) lines.push(`> Original upload saved at \`${storedPath}\`.`);
+  if (warnings.length) lines.push(`> Extraction notes: ${warnings.join(" | ")}`);
+  lines.push("", normalizeExtractedMarkdown(extractedContent));
+  return `${lines.join("\n")}\n`;
 }
 
 function buildExcerpt(body = "", maxLength = 1200) {
@@ -305,6 +341,137 @@ async function requireRole(request, minimumRole) {
     throw Object.assign(new Error("Insufficient permissions"), { status: 403 });
   }
   return user;
+}
+
+function parseJsonArray(value) {
+  if (!value) return [];
+  if (Array.isArray(value)) return value;
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function rowToChatSession(row) {
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    title: row.title,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    message_count: Number(row.message_count || 0),
+    last_message_at: row.last_message_at || null,
+  };
+}
+
+function rowToChatMessage(row) {
+  return {
+    id: row.id,
+    session_id: row.session_id,
+    role: row.role,
+    content: row.content,
+    sources: parseJsonArray(row.sources_json),
+    model: row.model || "",
+    retrieval_mode: row.retrieval_mode || "",
+    created_at: row.created_at,
+  };
+}
+
+async function listChatSessions(userId) {
+  const rows = await query(
+    `select s.id, s.user_id, s.title, s.created_at, s.updated_at,
+            count(m.id) as message_count, max(m.created_at) as last_message_at
+       from chat_sessions s
+       left join chat_messages m on m.session_id = s.id
+      where s.user_id = ?
+      group by s.id, s.user_id, s.title, s.created_at, s.updated_at
+      order by s.updated_at desc, s.id desc`,
+    [userId],
+  );
+  return rows.map(rowToChatSession);
+}
+
+async function createChatSession(userId, title = "") {
+  const now = sqlDate();
+  const trimmedTitle = String(title || "").trim().slice(0, 255);
+  const result = await execute(
+    "insert into chat_sessions (user_id, title, created_at, updated_at) values (?, ?, ?, ?)",
+    [userId, trimmedTitle, now, now],
+  );
+  const row = await one("select * from chat_sessions where id = ?", [result.insertId]);
+  return rowToChatSession({ ...row, message_count: 0, last_message_at: null });
+}
+
+async function getOwnedChatSession(sessionId, userId) {
+  const row = await one("select * from chat_sessions where id = ? and user_id = ?", [sessionId, userId]);
+  if (!row) throw Object.assign(new Error("Chat session not found"), { status: 404 });
+  return row;
+}
+
+async function listChatMessages(sessionId, userId) {
+  await getOwnedChatSession(sessionId, userId);
+  const rows = await query(
+    "select * from chat_messages where session_id = ? order by created_at asc, id asc",
+    [sessionId],
+  );
+  return rows.map(rowToChatMessage);
+}
+
+async function appendChatMessage(sessionId, role, content, options = {}) {
+  const now = sqlDate();
+  await execute(
+    `insert into chat_messages
+       (session_id, role, content, sources_json, model, retrieval_mode, created_at)
+     values (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      sessionId,
+      role,
+      String(content || ""),
+      JSON.stringify(Array.isArray(options.sources) ? options.sources : []),
+      String(options.model || ""),
+      String(options.retrieval_mode || ""),
+      now,
+    ],
+  );
+  await execute("update chat_sessions set updated_at = ? where id = ?", [now, sessionId]);
+}
+
+async function renameChatSessionIfNeeded(sessionId, title) {
+  const trimmedTitle = String(title || "").trim().slice(0, 255);
+  if (!trimmedTitle) return;
+  await execute("update chat_sessions set title = ? where id = ? and title = ''", [trimmedTitle, sessionId]);
+}
+
+async function askInChatSession(user, sessionId, question) {
+  const session = await getOwnedChatSession(sessionId, user.id);
+  const history = await listChatMessages(session.id, user.id);
+  const reply = await askKnowledgeAgent(question, history);
+  await appendChatMessage(session.id, "user", question);
+  await appendChatMessage(session.id, "assistant", reply.answer, {
+    sources: reply.sources,
+    model: reply.model,
+    retrieval_mode: reply.retrieval_mode,
+  });
+  await renameChatSessionIfNeeded(session.id, String(question || "").trim().slice(0, 80));
+  return {
+    session: rowToChatSession({
+      ...session,
+      title: session.title || String(question || "").trim().slice(0, 80),
+      updated_at: sqlDate(),
+      message_count: history.length + 2,
+      last_message_at: sqlDate(),
+    }),
+    answer: reply.answer,
+    sources: reply.sources,
+    model: reply.model,
+    retrieval_mode: reply.retrieval_mode,
+    messages: await listChatMessages(session.id, user.id),
+  };
 }
 
 function rowToCase(row) {
@@ -473,6 +640,128 @@ async function ensureDir(path) {
   await mkdir(path, { recursive: true });
 }
 
+async function parseMultipartUpload(request) {
+  return await new Promise((resolvePromise, rejectPromise) => {
+    const busboy = Busboy({ headers: request.headers });
+    let fileBuffer = Buffer.alloc(0);
+    let fileName = "";
+    let mimeType = "";
+    let fieldFilename = "";
+
+    busboy.on("file", (_fieldName, file, info) => {
+      fileName = info.filename || fileName;
+      mimeType = info.mimeType || mimeType;
+      const chunks = [];
+      file.on("data", (chunk) => chunks.push(chunk));
+      file.on("end", () => {
+        fileBuffer = Buffer.concat(chunks);
+      });
+    });
+
+    busboy.on("field", (name, value) => {
+      if (name === "filename") fieldFilename = value;
+    });
+
+    busboy.on("error", rejectPromise);
+    busboy.on("finish", () => {
+      resolvePromise({
+        buffer: fileBuffer,
+        fileName: fileName || fieldFilename || "upload",
+        mimeType,
+      });
+    });
+
+    request.pipe(busboy);
+  });
+}
+
+async function saveUploadedBinary(originalName, buffer) {
+  await ensureDir(UPLOAD_DIR);
+  const timestamp = nowIso().replace(/[-:.TZ]/g, "").slice(0, 14);
+  const safeName = sanitizeUploadFilename(originalName, basename(originalName, extnameLower(originalName)));
+  const uploadFilename = `${timestamp}-${safeName}`;
+  const absolutePath = resolve(UPLOAD_DIR, uploadFilename);
+  if (!ensureWithinRoot(absolutePath, UPLOAD_DIR)) throw Object.assign(new Error("Invalid upload path"), { status: 400 });
+  await writeFile(absolutePath, buffer);
+  return relative(ROOT, absolutePath).replaceAll("\\", "/");
+}
+
+async function extractPdfToMarkdown(buffer, originalName, storedPath) {
+  const parser = new PDFParse({ data: new Uint8Array(buffer) });
+  try {
+    const text = await parser.getText();
+    const markdown = buildExtractedMarkdown({
+      originalName,
+      storedPath,
+      extractedContent: text.text || "",
+      extractorLabel: "pdf-parse",
+    });
+    return { markdown, warnings: [] };
+  } finally {
+    await parser.destroy().catch(() => {});
+  }
+}
+
+async function extractDocxToMarkdown(buffer, originalName, storedPath) {
+  const result = await mammoth.convertToMarkdown({ buffer });
+  const warnings = (result.messages || []).map((entry) => entry.message).filter(Boolean);
+  return {
+    markdown: buildExtractedMarkdown({
+      originalName,
+      storedPath,
+      extractedContent: result.value || "",
+      extractorLabel: "mammoth",
+      warnings,
+    }),
+    warnings,
+  };
+}
+
+async function extractUploadedSource(request) {
+  const contentType = String(request.headers["content-type"] || "");
+  if (!contentType.toLowerCase().startsWith("multipart/form-data")) {
+    throw Object.assign(new Error("Expected multipart/form-data upload"), { status: 400 });
+  }
+
+  const { buffer, fileName } = await parseMultipartUpload(request);
+  if (!buffer.length) throw Object.assign(new Error("No file uploaded"), { status: 400 });
+
+  const originalName = String(fileName || "upload").trim() || "upload";
+  const extension = extnameLower(originalName);
+  if (![".pdf", ".docx", ".md", ".txt"].includes(extension)) {
+    throw Object.assign(new Error("Unsupported file type. Use .pdf, .docx, .md, or .txt"), { status: 400 });
+  }
+
+  const storedPath = await saveUploadedBinary(originalName, buffer);
+  let markdown = "";
+  let warnings = [];
+
+  if (extension === ".pdf") {
+    ({ markdown, warnings } = await extractPdfToMarkdown(buffer, originalName, storedPath));
+  } else if (extension === ".docx") {
+    ({ markdown, warnings } = await extractDocxToMarkdown(buffer, originalName, storedPath));
+  } else {
+    markdown = buildExtractedMarkdown({
+      originalName,
+      storedPath,
+      extractedContent: decodeTextBuffer(buffer),
+      extractorLabel: "plain-text import",
+    });
+  }
+
+  if (!normalizeExtractedMarkdown(markdown)) {
+    throw Object.assign(new Error("Uploaded file was extracted but no usable text was produced"), { status: 422 });
+  }
+
+  return {
+    filename: `${todayDate()}-${slugify(basename(originalName, extension))}.md`,
+    content: markdown,
+    upload_path: storedPath,
+    original_name: originalName,
+    warnings,
+  };
+}
+
 async function listMarkdownFiles(rootDir) {
   const entries = await readdir(rootDir, { withFileTypes: true });
   const files = [];
@@ -581,6 +870,18 @@ function sanitizeFilename(input, fallbackTitle) {
     return base.endsWith(".md") ? base : `${base || "note"}.md`;
   }
   return `${todayDate()}-${slugify(fallbackTitle || "note")}.md`;
+}
+
+function sanitizeUploadFilename(input, fallbackTitle) {
+  const clean = String(input || "").trim();
+  const extension = extnameLower(clean);
+  const stem = extension ? clean.slice(0, -extension.length) : clean;
+  const normalizedStem = String(stem || fallbackTitle || "upload")
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  return `${normalizedStem || "upload"}${extension}`;
 }
 
 async function writeTrackedFile(repoRelativePath, content) {
@@ -697,6 +998,25 @@ function extractPrVerdict(details = "") {
   return match ? match[1] : "";
 }
 
+async function derivePrVerdict(caseRow, details = "") {
+  const direct = extractPrVerdict(details);
+  if (direct) return direct;
+
+  if (/\bPASS\.\s+PR Agent has finalized the draft\./i.test(String(details))) return "PASS";
+
+  const draftPath = String(caseRow?.draft_path || "");
+  if (draftPath) {
+    const reportAbsolute = resolve(REPORT_DIR, `review_report_${basename(draftPath)}`);
+    try {
+      const reportContent = await readFile(reportAbsolute, "utf8");
+      const fromReport = extractPrVerdict(reportContent);
+      if (fromReport) return fromReport;
+    } catch {}
+  }
+
+  return "";
+}
+
 async function refreshArtifacts(caseRow, options = {}) {
   const rawAbsolute = resolve(ROOT, caseRow.raw_path);
   const generatedDraftAbsolute = resolve(DRAFT_DIR, buildDraftFilename(rawAbsolute, todayDate()));
@@ -730,20 +1050,25 @@ async function runPr(caseId, actor) {
   const draftAbsolute = resolve(ROOT, caseRow.draft_path);
   const result = await runAgent("pr", draftAbsolute);
   const details = summarizeExec(result);
-  const agentVerdict = extractPrVerdict(details);
+  const agentVerdict = await derivePrVerdict(caseRow, details);
   caseRow = await refreshArtifacts(caseRow);
   let currentStage = "awaiting_author";
   let verdict = agentVerdict || caseRow.pr_verdict;
+  let approvalStatus = caseRow.approval_status || "pending";
   if (agentVerdict === "PASS") {
     currentStage = "awaiting_approval";
+    approvalStatus = "ready";
   } else if (agentVerdict === "CLARIFY") {
     currentStage = "pr_clarify";
+    approvalStatus = "pending";
   } else if (agentVerdict === "FAIL") {
     currentStage = "pr_clarify";
+    approvalStatus = "pending";
   }
   caseRow = await updateCase(caseId, {
     current_stage: currentStage,
     pr_verdict: verdict,
+    approval_status: approvalStatus,
     synthesis_path: agentVerdict === "PASS" ? caseRow.synthesis_path : "",
     last_error: agentVerdict ? "" : "PR verdict not found in agent response",
   });
@@ -921,7 +1246,7 @@ async function searchLlmWikiPages(queryText, limit = 5) {
   return pages;
 }
 
-async function askKnowledgeAgent(question) {
+async function askKnowledgeAgent(question, history = []) {
   const trimmedQuestion = String(question || "").trim();
   if (!trimmedQuestion) {
     throw Object.assign(new Error("Question is required"), { status: 400 });
@@ -930,7 +1255,16 @@ async function askKnowledgeAgent(question) {
     throw Object.assign(new Error("DEEPSEEK_API_KEY is not configured"), { status: 503 });
   }
 
-  const sources = await searchLlmWikiPages(trimmedQuestion, 5);
+  const recentHistory = Array.isArray(history)
+    ? history
+      .filter((entry) => entry && typeof entry.content === "string" && typeof entry.role === "string")
+      .slice(-8)
+    : [];
+  const retrievalQuery = [...recentHistory.filter((entry) => entry.role === "user").map((entry) => entry.content), trimmedQuestion]
+    .join("\n")
+    .trim();
+
+  const sources = await searchLlmWikiPages(retrievalQuery || trimmedQuestion, 5);
   if (!sources.length) {
     return {
       answer: "No matching llm_wiki context was found for that question.",
@@ -950,6 +1284,10 @@ async function askKnowledgeAgent(question) {
     `Summary: ${source.summary || ""}`,
     `Excerpt: ${source.excerpt || ""}`,
   ].join("\n")).join("\n\n");
+
+  const conversationBlock = recentHistory.length
+    ? recentHistory.map((entry) => `${entry.role === "assistant" ? "Assistant" : "User"}: ${entry.content}`).join("\n\n")
+    : "";
 
   const response = await fetch(`${DEEPSEEK_API_BASE}/chat/completions`, {
     method: "POST",
@@ -972,7 +1310,11 @@ async function askKnowledgeAgent(question) {
         },
         {
           role: "user",
-          content: `Question:\n${trimmedQuestion}\n\nRetrieved llm_wiki context:\n\n${contextBlocks}`,
+          content: [
+            conversationBlock ? `Recent conversation:\n${conversationBlock}` : "",
+            `Question:\n${trimmedQuestion}`,
+            `Retrieved llm_wiki context:\n\n${contextBlocks}`,
+          ].filter(Boolean).join("\n\n"),
         },
       ],
     }),
@@ -1143,17 +1485,31 @@ async function runHive(caseId, actor) {
     if (projectEntry) {
       await callLlmWikiApi(`/projects/${encodeURIComponent(projectEntry.id)}/sources/rescan`, { method: "POST", body: "{}" });
       mode = "API-assisted";
-      status = "simulated";
       rescanCalled = "yes";
-      registrationConfirmed = "yes";
+      try {
+        const confirmed = await confirmLlmWikiIngested({
+          llmWikiTarget,
+          title,
+          sourcePath: caseRow.synthesis_path,
+        });
+        if (confirmed) {
+          status = "registered";
+          registrationConfirmed = "yes";
+        }
+      } catch {
+        status = "pending-host-sync";
+        registrationConfirmed = "pending";
+      }
     }
   } catch {}
 
   const hiveReportRelative = `workspace/report/hive_ingestion_${basename(caseRow.synthesis_path)}`;
   const handoffRelative = `workspace/report/hive_handoff_${basename(caseRow.synthesis_path, ".md")}.json`;
-  const verification = mode === "API-assisted"
-    ? "approved note staged and llm_wiki rescan requested"
-    : "approved note staged into llm_wiki workspace/raw/sources pending later rescan";
+  const verification = status === "registered"
+    ? "approved note staged and llm_wiki ingestion confirmed"
+    : mode === "API-assisted"
+      ? "approved note staged and llm_wiki rescan requested"
+      : "approved note staged into llm_wiki workspace/raw/sources pending later rescan";
   const beePublishPayload = buildBeePublishPayload({
     sourcePath: caseRow.synthesis_path,
     llmWikiTarget,
@@ -1329,6 +1685,17 @@ async function handle(request, response) {
       sendJson(response, 200, await askKnowledgeAgent(body.question));
       return;
     }
+    if (request.method === "GET" && pathname === "/api/chat/sessions") {
+      const user = await requireUser(request);
+      sendJson(response, 200, { sessions: await listChatSessions(user.id) });
+      return;
+    }
+    if (request.method === "POST" && pathname === "/api/chat/sessions") {
+      const user = await requireUser(request);
+      const body = await readJson(request);
+      sendJson(response, 201, { session: await createChatSession(user.id, body.title) });
+      return;
+    }
     if (request.method === "GET" && pathname === "/api/auth/session") {
       sendJson(response, 200, { user: await getSessionUser(request) });
       return;
@@ -1357,6 +1724,11 @@ async function handle(request, response) {
     if (request.method === "GET" && pathname === "/api/workflow/cases") {
       await requireUser(request);
       sendJson(response, 200, { cases: await listCases() });
+      return;
+    }
+    if (request.method === "POST" && pathname === "/api/workflow/extract-source") {
+      await requireUser(request);
+      sendJson(response, 200, await extractUploadedSource(request));
       return;
     }
     if (request.method === "POST" && pathname === "/api/workflow/cases") {
@@ -1419,6 +1791,33 @@ async function handle(request, response) {
       if (request.method === "POST" && action === "run-bee") {
         const user = await requireRole(request, "senior");
         sendJson(response, 200, { case: await caseToJson(await runBee(caseId, user), true) });
+        return;
+      }
+    }
+
+    const chatMatch = pathname.match(/^\/api\/chat\/sessions\/(\d+)(?:\/messages)?$/);
+    if (chatMatch) {
+      const user = await requireUser(request);
+      const sessionId = Number(chatMatch[1]);
+      const isMessagesRoute = pathname.endsWith("/messages");
+      if (request.method === "GET" && !isMessagesRoute) {
+        const session = await getOwnedChatSession(sessionId, user.id);
+        sendJson(response, 200, {
+          session: rowToChatSession({
+            ...session,
+            message_count: (await listChatMessages(sessionId, user.id)).length,
+            last_message_at: session.updated_at,
+          }),
+        });
+        return;
+      }
+      if (request.method === "GET" && isMessagesRoute) {
+        sendJson(response, 200, { messages: await listChatMessages(sessionId, user.id) });
+        return;
+      }
+      if (request.method === "POST" && isMessagesRoute) {
+        const body = await readJson(request);
+        sendJson(response, 200, await askInChatSession(user, sessionId, body.question));
         return;
       }
     }

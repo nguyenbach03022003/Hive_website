@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HIVE_WEB | Ask Agent</title>
+  <meta name="description" content="Persistent Ask Agent workspace with chat history grouped by signed-in user and session.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="agent-body">
+  <header class="topbar">
+    <a class="brand" href="/index.html" aria-label="HIVE_WEB Knowledge Base">
+      <span class="brand-mark">HW</span>
+      <span>HIVE_WEB</span>
+    </a>
+    <nav class="nav" aria-label="Primary navigation">
+      <a href="/index.html#library">Library</a>
+      <a href="/ask-agent.html">Ask Agent</a>
+      <a href="/workspace.html">Workspace</a>
+    </nav>
+    <div class="actions">
+      <div class="workflow-user" id="agent-user"></div>
+      <button class="button button-soft" type="button" id="agent-logout">Log out</button>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    </div>
+  </header>
+
+  <main class="agent-shell">
+    <aside class="panel agent-sidebar">
+      <div class="panel-head">
+        <div>
+          <p class="card-kicker">Sessions</p>
+          <h2>Ask Agent</h2>
+        </div>
+        <button class="button" type="button" id="new-chat-button">New chat</button>
+      </div>
+      <p class="muted">Mỗi user có lịch sử riêng. Mỗi hội thoại được lưu theo từng session để mở lại và tiếp tục trao đổi.</p>
+      <div class="agent-session-list" id="agent-session-list"></div>
+    </aside>
+
+    <section class="panel agent-main">
+      <div class="agent-main-head">
+        <div>
+          <p class="card-kicker">Conversation</p>
+          <h1 id="agent-session-title">New session</h1>
+        </div>
+        <span class="pill mono-pill" id="agent-session-meta">No session selected</span>
+      </div>
+
+      <div class="agent-status" id="agent-status" hidden></div>
+      <div class="agent-thread" id="agent-thread"></div>
+
+      <form class="agent-composer" id="agent-form">
+        <label for="agent-question">Question</label>
+        <textarea id="agent-question" rows="4" placeholder="Ask using the reviewed llm_wiki knowledge base..."></textarea>
+        <div class="agent-composer-actions">
+          <span class="muted">Câu trả lời sẽ lưu vào đúng session hiện tại của user đang đăng nhập.</span>
+          <button class="button" type="submit" id="agent-send-button">Send</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <script src="ask-agent.js"></script>
+</body>
+</html>

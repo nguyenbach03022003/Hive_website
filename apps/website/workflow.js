@@ -22,6 +22,16 @@ async function api(path, options = {}) {
   return payload;
 }
 
+async function uploadApi(path, formData) {
+  const response = await fetch(path, {
+    method: "POST",
+    body: formData,
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.error || `Upload failed: ${response.status}`);
+  return payload;
+}
+
 function escapeHtml(value = "") {
   return String(value)
     .replaceAll("&", "&amp;")
@@ -112,6 +122,11 @@ function renderCaseList() {
 
 function renderSummary() {
   const item = state.selectedCase;
+  const approvalLabel = item
+    ? ((item.pr_verdict === "PASS" && ["pending", ""].includes(String(item.approval_status || "").toLowerCase()))
+      ? "ready"
+      : (item.approval_status || "pending"))
+    : "pending";
   document.getElementById("case-title").textContent = item ? item.title : "Select a case";
   const stagePill = document.getElementById("case-stage-pill");
   if (stagePill) {
@@ -122,7 +137,7 @@ function renderSummary() {
     <span><strong>Owner:</strong> ${escapeHtml(item.owner_email)}</span>
     <span><strong>Raw:</strong> ${escapeHtml(item.raw_filename)}</span>
     <span><strong>PR:</strong> <span class="workflow-badge ${verdictBadgeClass(item.pr_verdict)}">${escapeHtml(item.pr_verdict || "pending")}</span></span>
-    <span><strong>Approval:</strong> ${escapeHtml(item.approval_status || "pending")}</span>
+    <span><strong>Approval:</strong> ${escapeHtml(approvalLabel)}</span>
     <span><strong>llm_wiki:</strong> ${escapeHtml(item.llm_wiki_mode || "not-started")}</span>
   ` : "";
 
@@ -135,7 +150,7 @@ function renderSummary() {
   const buttons = isOperator()
     ? [
       { id: "run-doc", label: "Generate Draft" },
-      { id: "run-pr", label: item.question_path ? "Submit Answers" : "Submit for PR", disabled: !item.draft_path },
+      { id: "run-pr", label: item.pr_verdict === "PASS" ? "Re-run PR" : (item.question_path ? "Submit Answers" : "Submit for PR"), disabled: !item.draft_path },
     ]
     : [
       { id: "run-doc", label: "Run Doc_Agent" },
@@ -206,6 +221,7 @@ function verdictBadgeClass(verdict) {
 function stageBadgeClass(stage) {
   const normalized = String(stage || "").toLowerCase();
   if (["approved", "published"].includes(normalized)) return "workflow-badge-ok";
+  if (normalized === "awaiting_approval") return "workflow-badge-info";
   if (["pr_clarify", "review", "clarify"].includes(normalized)) return "workflow-badge-warn";
   return "workflow-badge-neutral";
 }
@@ -254,6 +270,7 @@ function parseQuestionBlocks(content = "") {
 }
 
 function questionStatusLabel(item) {
+  if (state.selectedCase?.pr_verdict === "PASS") return "Resolved";
   if (item.type === "boolean") {
     const answer = String(item.answer || "").trim().toLowerCase();
     if (answer === "yes" || answer === "no") return answer.toUpperCase();
@@ -557,6 +574,32 @@ async function createCase(event) {
   }
 }
 
+async function extractUpload() {
+  const input = document.getElementById("new-case-upload");
+  const status = document.getElementById("extract-upload-status");
+  const file = input?.files?.[0];
+  if (!file) {
+    if (status) status.textContent = "Choose a PDF, DOCX, MD, or TXT file first.";
+    return;
+  }
+
+  const formData = new FormData();
+  formData.append("file", file, file.name);
+  if (status) status.textContent = `Extracting ${file.name}...`;
+  try {
+    const payload = await uploadApi("/api/workflow/extract-source", formData);
+    document.getElementById("new-case-filename").value = payload.filename || "";
+    document.getElementById("new-case-content").value = payload.content || "";
+    if (status) {
+      status.textContent = payload.warnings?.length
+        ? `Extracted with notes: ${payload.warnings.join(" | ")}`
+        : `Extracted ${payload.original_name} to markdown.`;
+    }
+  } catch (error) {
+    if (status) status.textContent = error.message;
+  }
+}
+
 async function saveDraft() {
   if (!state.selectedCase?.draft_path) return;
   setStatus("Saving draft...");
@@ -599,6 +642,7 @@ async function init() {
     tab.addEventListener("click", () => switchTab(tab.dataset.tab));
   });
   document.getElementById("new-case-form").addEventListener("submit", createCase);
+  document.getElementById("extract-upload-button").addEventListener("click", extractUpload);
   document.getElementById("save-draft-button").addEventListener("click", saveDraft);
   document.getElementById("save-question-button").addEventListener("click", saveQuestion);
   document.getElementById("question-content").addEventListener("input", (event) => {

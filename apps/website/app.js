@@ -233,34 +233,8 @@ function setupSearch() {
   const modal = document.querySelector("[data-search-modal]");
   const input = document.querySelector("#search-input");
   const results = document.querySelector("#search-results");
-  const askButton = document.querySelector("#ask-agent-button");
-  const agentPanel = document.querySelector("#search-agent-panel");
-  const agentStatus = document.querySelector("#search-agent-status");
-  const agentAnswer = document.querySelector("#search-agent-answer");
-  const agentSources = document.querySelector("#search-agent-sources");
   const openButtons = document.querySelectorAll("[data-open-search]");
-  if (!modal || !input || !results || !askButton || !agentPanel || !agentStatus || !agentAnswer || !agentSources) return;
-
-  const clearAgentPanel = () => {
-    agentPanel.hidden = true;
-    agentStatus.textContent = "Idle";
-    agentAnswer.innerHTML = "";
-    agentSources.innerHTML = "";
-  };
-
-  const renderAgentResponse = (payload) => {
-    agentPanel.hidden = false;
-    agentStatus.textContent = `${payload.model || "agent"} | ${payload.retrieval_mode || "search"}`;
-    agentAnswer.innerHTML = escapeHtml(payload.answer || "").replace(/\n/g, "<br>");
-    const sources = Array.isArray(payload.sources) ? payload.sources : [];
-    agentSources.innerHTML = sources.map((source, index) => `
-      <a class="search-agent-source" href="/knowledge/${encodeURIComponent(source.slug || "")}/">
-        <strong>[Source ${index + 1}] ${escapeHtml(source.title || source.slug || "Untitled")}</strong>
-        <span>${escapeHtml(source.project || source.type || "")}</span>
-        <span>${escapeHtml(source.source_path || "")}</span>
-      </a>
-    `).join("");
-  };
+  if (!modal || !input || !results) return;
 
   const render = () => {
     const query = input.value.trim().toLowerCase();
@@ -276,7 +250,6 @@ function setupSearch() {
   const open = () => {
     modal.hidden = false;
     input.value = "";
-    clearAgentPanel();
     render();
     requestAnimationFrame(() => input.focus());
   };
@@ -284,34 +257,8 @@ function setupSearch() {
   const close = () => {
     modal.hidden = true;
   };
-
-  const askAgent = async () => {
-    const question = input.value.trim();
-    if (!question) return;
-    askButton.disabled = true;
-    agentPanel.hidden = false;
-    agentStatus.textContent = "Searching llm_wiki...";
-    agentAnswer.innerHTML = "";
-    agentSources.innerHTML = "";
-    try {
-      const payload = await api("/knowledge/ask", {
-        method: "POST",
-        body: JSON.stringify({ question }),
-      });
-      renderAgentResponse(payload);
-    } catch (error) {
-      agentPanel.hidden = false;
-      agentStatus.textContent = "Failed";
-      agentAnswer.textContent = error.message;
-      agentSources.innerHTML = "";
-    } finally {
-      askButton.disabled = false;
-    }
-  };
-
   openButtons.forEach((button) => button.addEventListener("click", open));
   input.addEventListener("input", render);
-  askButton.addEventListener("click", askAgent);
   modal.addEventListener("click", (event) => {
     if (event.target === modal) close();
   });
@@ -319,10 +266,6 @@ function setupSearch() {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
       open();
-    }
-    if (modal.hidden === false && event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
-      event.preventDefault();
-      askAgent();
     }
     if (event.key === "Escape") close();
   });

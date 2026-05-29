@@ -37,6 +37,14 @@
       </div>
       <form class="workflow-form" id="new-case-form">
         <label>
+          Upload source file
+          <input id="new-case-upload" type="file" accept=".pdf,.docx,.md,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/markdown,text/plain">
+        </label>
+        <div class="workflow-inline-actions">
+          <button class="button button-soft" type="button" id="extract-upload-button">Extract to markdown</button>
+          <span class="muted" id="extract-upload-status">PDF/DOCX will be converted before Doc_Agent runs.</span>
+        </div>
+        <label>
           Raw filename
           <input id="new-case-filename" type="text" placeholder="2026-05-26-uart-incident.md">
         </label>

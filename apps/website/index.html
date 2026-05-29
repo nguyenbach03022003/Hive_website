@@ -24,6 +24,7 @@
         <span>Search knowledge...</span>
         <kbd>Ctrl K</kbd>
       </button>
+      <a class="button button-soft" href="/ask-agent.html">Ask Agent</a>
       <a class="button button-soft" href="/login.html">Sign in</a>
       <button class="theme-toggle" type="button" data-theme-toggle aria-label="Toggle theme"></button>
     </div>
@@ -42,7 +43,7 @@
           </p>
           <div class="hero-actions">
             <a class="button" href="#library">Open Library</a>
-            <a class="button button-ghost" href="/login.html">Open Login</a>
+            <a class="button button-ghost" href="/ask-agent.html">Open Ask Agent</a>
           </div>
           <div class="hero-meta" aria-label="Knowledge base metrics">
             <span><strong data-stat="articles">0</strong> articles</span>
@@ -206,15 +207,6 @@
     <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search">
       <div class="search-input-row">
         <input id="search-input" type="search" placeholder="Search title, project, tag, body..." autocomplete="off">
-        <button class="button" type="button" id="ask-agent-button">Ask agent</button>
-      </div>
-      <div class="search-agent" id="search-agent-panel" hidden>
-        <div class="search-agent-head">
-          <strong>Agent answer</strong>
-          <span id="search-agent-status">Idle</span>
-        </div>
-        <div class="search-agent-answer" id="search-agent-answer"></div>
-        <div class="search-agent-sources" id="search-agent-sources"></div>
       </div>
       <div class="search-results" id="search-results"></div>
     </div>

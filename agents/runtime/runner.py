@@ -539,6 +539,11 @@ def pr_agent_model(config: RunnerConfig) -> str:
     return extract_config_value(config_yaml, "model") or "deepseek-v4-pro"
 
 
+def doc_agent_model(config: RunnerConfig) -> str:
+    config_yaml = read_file(config.doc_agent_dir / "config.yaml") or ""
+    return extract_config_value(config_yaml, "model") or "deepseek-v4-flash"
+
+
 def build_coding_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> str:
     readme_md = read_file(config.coding_agent_dir / "README.md") or ""
     config_yaml = read_file(config.coding_agent_dir / "config.yaml") or ""
@@ -1921,7 +1926,7 @@ def execute_pr_agent_tool_calls(
                 continue
             if write_output:
                 final_path = config.synthesis_dir / draft_path.name
-                save_text(final_path, content)
+                save_text(final_path, remove_interview_evidence_section(content))
                 print(f"-> Tool write_finalized_note saved finalized content to: {final_path}")
             continue
 
@@ -1950,7 +1955,7 @@ def run_doc_agent(
     print(f"Doc_Agent: Processing... (Date: {today})")
 
     draft_output = client.generate(
-        model="deepseek-v4-pro",
+        model=doc_agent_model(config),
         system_prompt=system_prompt,
         user_message=(
             "Please process the following raw note according to your workflow "
@@ -2022,7 +2027,7 @@ def run_pr_agent(
         print(f"Audit complete. Report saved to: {report_path}")
 
     tool_calls = extract_pr_agent_tool_calls(review_output)
-    tools_executed, draft_content = execute_pr_agent_tool_calls(
+    _, draft_content = execute_pr_agent_tool_calls(
         tool_calls,
         draft_path=draft_path,
         config=config,
@@ -2030,8 +2035,6 @@ def run_pr_agent(
         interview_content=interview_content,
         write_output=write_output,
     )
-    if tools_executed:
-        return review_output
 
     revised_draft = extract_revised_draft(review_output)
     revised_draft_applied = False
@@ -2061,7 +2064,13 @@ def run_pr_agent(
     if extract_pr_verdict(review_output) == "PASS":
         print("PASS. PR Agent has finalized the draft.")
         if write_output:
-            finalized_draft = extract_finalized_draft(review_output)
+            finalized_draft = None
+            for call in reversed(tool_calls):
+                if call.get("tool") == "write_finalized_note" and isinstance(call.get("content"), str):
+                    finalized_draft = call["content"]
+                    break
+            if not finalized_draft:
+                finalized_draft = extract_finalized_draft(review_output)
             if not finalized_draft:
                 finalized_draft = read_file(draft_path) or draft_content
             else:
@@ -2075,6 +2084,15 @@ def run_pr_agent(
                     f"WARNING: Refused PASS output because finalized draft still has {len(unresolved_placeholders)} unresolved placeholder(s)."
                 )
                 return review_output
+            draft_placeholders = unresolved_placeholder_lines(draft_content)
+            if draft_content != finalized_draft or draft_placeholders:
+                is_valid, reason = validate_candidate_draft(finalized_draft, draft_content, interview_content)
+                if not is_valid:
+                    print(f"WARNING: Refused draft sync from PASS content because {reason}.")
+                    return review_output
+                save_text(draft_path, finalized_draft)
+                draft_content = finalized_draft
+                print(f"-> Synced PASS content back into draft: {draft_path}")
             final_path = config.synthesis_dir / draft_path.name
             save_text(final_path, remove_interview_evidence_section(finalized_draft))
             print(f"-> Saved finalized content to: {final_path}")

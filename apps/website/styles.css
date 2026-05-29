@@ -1350,6 +1350,7 @@ textarea:focus {
 .workflow-form,
 .workflow-meta,
 .workflow-actions,
+.workflow-inline-actions,
 .workflow-case-list,
 .workflow-log,
 .workflow-user {
@@ -1361,6 +1362,12 @@ textarea:focus {
 .workflow-case-list,
 .workflow-log {
   gap: 14px;
+}
+
+.workflow-inline-actions {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
 }
 
 .workflow-form textarea,
@@ -1823,6 +1830,163 @@ textarea:focus {
   min-height: 220px;
 }
 
+.agent-body {
+  min-height: 100vh;
+  overflow: hidden;
+}
+
+.agent-shell {
+  display: grid;
+  grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
+  gap: 22px;
+  padding: 28px clamp(18px, 4vw, 40px) 44px;
+  height: calc(100vh - 69px);
+  overflow: hidden;
+}
+
+.agent-sidebar,
+.agent-main,
+.agent-session-list,
+.agent-thread,
+.agent-composer,
+.agent-message-sources {
+  display: grid;
+}
+
+.agent-sidebar,
+.agent-main,
+.agent-session-list,
+.agent-thread,
+.agent-composer {
+  gap: 14px;
+}
+
+.agent-sidebar {
+  align-self: start;
+  position: sticky;
+  top: 86px;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.agent-main {
+  height: 100%;
+  min-height: 0;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  overflow: hidden;
+}
+
+.agent-session-list {
+  min-height: 0;
+  overflow: auto;
+}
+
+.agent-session {
+  display: grid;
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 14px 16px;
+  background: color-mix(in srgb, var(--bg-elev) 92%, transparent);
+  color: var(--text-soft);
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-session:hover,
+.agent-session.is-active {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elev));
+  color: var(--text);
+}
+
+.agent-main-head,
+.agent-message-head,
+.agent-composer-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: start;
+}
+
+.agent-main-head h1 {
+  margin: 4px 0 0;
+  font-family: var(--serif);
+  font-size: clamp(28px, 4vw, 40px);
+  line-height: 1.05;
+}
+
+.agent-status {
+  border: 1px solid color-mix(in srgb, var(--ok) 28%, var(--border));
+  border-radius: 14px;
+  padding: 12px 14px;
+  background: color-mix(in srgb, var(--ok) 10%, var(--bg-elev));
+  color: var(--text);
+}
+
+.agent-status.is-error {
+  border-color: color-mix(in srgb, var(--danger) 34%, var(--border));
+  background: color-mix(in srgb, var(--danger) 12%, var(--bg-elev));
+}
+
+.agent-thread {
+  min-height: 0;
+  overflow: auto;
+  padding-right: 6px;
+}
+
+.agent-message {
+  display: grid;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 16px 18px;
+  background: color-mix(in srgb, var(--bg-elev) 92%, white 8%);
+}
+
+.agent-message-assistant {
+  background: color-mix(in srgb, var(--accent-2) 7%, var(--bg-elev));
+}
+
+.agent-message-user {
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-elev));
+}
+
+.agent-message-head span {
+  color: var(--text-mute);
+  font-size: 12px;
+}
+
+.agent-message-body {
+  color: var(--text);
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+
+.agent-message-sources {
+  gap: 8px;
+}
+
+.agent-source {
+  display: grid;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 10px 12px;
+  background: var(--bg-elev);
+}
+
+.agent-source span {
+  color: var(--text-soft);
+  font-size: 12px;
+}
+
+.agent-composer textarea {
+  min-height: 140px;
+  resize: vertical;
+}
+
 .workflow-hide-when-empty[hidden],
 .workflow-pane-body[hidden] {
   display: none;
@@ -1862,6 +2026,10 @@ textarea:focus {
   }
 
   .workflow-sidebar {
+    position: static;
+  }
+
+  .agent-sidebar {
     position: static;
   }
 }
@@ -1905,7 +2073,8 @@ textarea:focus {
   }
 
   .workflow-actions,
-  .workflow-meta {
+  .workflow-meta,
+  .workflow-inline-actions {
     grid-template-columns: 1fr;
   }
 
@@ -1925,6 +2094,13 @@ textarea:focus {
 
   .workflow-qa-choice {
     grid-template-columns: 1fr;
+  }
+
+  .agent-shell {
+    grid-template-columns: 1fr;
+    padding-inline: 14px;
+    height: auto;
+    overflow: visible;
   }
 }
 
@@ -1982,5 +2158,24 @@ textarea:focus {
   .workflow-actions .button,
   .workflow-actions .btn {
     width: 100%;
+  }
+
+  .agent-main-head,
+  .agent-message-head,
+  .agent-composer-actions {
+    flex-direction: column;
+  }
+
+  .agent-body {
+    overflow: auto;
+  }
+
+  .agent-shell {
+    min-height: calc(100vh - 69px);
+  }
+
+  .agent-sidebar,
+  .agent-main {
+    height: auto;
   }
 }

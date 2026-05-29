@@ -45,6 +45,28 @@ def clip_text(value: object, limit: int = 280) -> str:
     return text[: max(limit - 3, 0)].rstrip() + "..."
 
 
+def estimate_tokens(value: object) -> int:
+    text = str(value or "")
+    if not text:
+        return 0
+    # Lightweight heuristic for watcher visibility without an external tokenizer dependency.
+    return max(1, int(round(len(text) / 4)))
+
+
+def request_token_estimate(payload: dict[str, object]) -> int:
+    stored = payload.get("token_estimate")
+    if isinstance(stored, int):
+        return stored
+    return estimate_tokens(payload.get("system_prompt")) + estimate_tokens(payload.get("user_message"))
+
+
+def response_token_estimate(payload: dict[str, object]) -> int:
+    stored = payload.get("token_estimate")
+    if isinstance(stored, int):
+        return stored
+    return estimate_tokens(payload.get("response_text"))
+
+
 def parse_iso_timestamp(value: object) -> dt.datetime | None:
     text = str(value or "").strip()
     if not text:
@@ -86,9 +108,9 @@ def summarize_call_preview(call: dict[str, object]) -> str:
     response_excerpt = clip_text(response_payload.get("response_text"), 130)
     parts = []
     if prompt_excerpt:
-        parts.append(f"Prompt: {prompt_excerpt}")
+        parts.append(f"Prompt ({request_token_estimate(request_payload)} tok): {prompt_excerpt}")
     if response_excerpt:
-        parts.append(f"Response: {response_excerpt}")
+        parts.append(f"Response ({response_token_estimate(response_payload)} tok): {response_excerpt}")
     return "\n".join(parts)
 
 
@@ -149,6 +171,8 @@ def build_preview_text(selected_call: dict[str, object] | None) -> str:
     response_payload = selected_call.get("response") or {}
     sections = [
         f"CALL {selected_call.get('call_index')}",
+        f"REQUEST TOKENS (est): {request_token_estimate(request_payload)}",
+        f"RESPONSE TOKENS (est): {response_token_estimate(response_payload)}",
         "",
         "REQUEST USER MESSAGE",
         "--------------------",
@@ -198,6 +222,7 @@ class TracingClient(BaseClient):
             "engine": self._engine,
             "model": model,
             "temperature": temperature,
+            "token_estimate": estimate_tokens(system_prompt) + estimate_tokens(user_message),
             "system_prompt": system_prompt,
             "user_message": user_message,
         }
@@ -223,6 +248,7 @@ class TracingClient(BaseClient):
             "model": model,
             "temperature": temperature,
             "duration_ms": int((finished_at - started_at).total_seconds() * 1000),
+            "token_estimate": estimate_tokens(response_text),
             "response_text": response_text,
         }
         save_text(trace_stub.with_name(trace_stub.name + "_response.json"), json.dumps(response_payload, ensure_ascii=False, indent=2))
@@ -263,6 +289,7 @@ def print_trace_payload(payload: dict[str, object]) -> None:
     if phase == "REQUEST":
         print(f"model: {payload.get('model') or ''}", flush=True)
         print(f"temperature: {payload.get('temperature') or ''}", flush=True)
+        print(f"token_estimate: {request_token_estimate(payload)}", flush=True)
         print("", flush=True)
         print("--- SYSTEM PROMPT ---", flush=True)
         print(str(payload.get("system_prompt") or ""), flush=True)
@@ -272,6 +299,7 @@ def print_trace_payload(payload: dict[str, object]) -> None:
     elif phase == "RESPONSE":
         print(f"model: {payload.get('model') or ''}", flush=True)
         print(f"duration_ms: {payload.get('duration_ms') or ''}", flush=True)
+        print(f"token_estimate: {response_token_estimate(payload)}", flush=True)
         print("", flush=True)
         print("--- RESPONSE TEXT ---", flush=True)
         print(str(payload.get("response_text") or ""), flush=True)
@@ -676,6 +704,8 @@ def launch_trace_gui(trace_dir: Path, poll_interval: float) -> int:
         call_count = len(run.get("calls") or [])
         completed = run_completion_ratio(run)
         duration = run_total_duration_ms(run)
+        request_tokens = sum(request_token_estimate(call.get("request") or {}) for call in run.get("calls") or [])
+        response_tokens = sum(response_token_estimate(call.get("response") or {}) for call in run.get("calls") or [])
         preview = clip_text(summarize_call_preview((run.get("calls") or [None])[0]), 72)
         parts = [
             started_at,
@@ -683,6 +713,7 @@ def launch_trace_gui(trace_dir: Path, poll_interval: float) -> int:
             target.name or "[unknown target]",
             f"calls={call_count}",
             f"done={completed}",
+            f"tok={request_tokens}/{response_tokens}",
         ]
         if duration:
             parts.append(f"{duration} ms")
@@ -730,6 +761,8 @@ def launch_trace_gui(trace_dir: Path, poll_interval: float) -> int:
             + f"    Calls: {len(calls)}"
             + f"    Completed: {run_completion_ratio(run)}"
             + f"    Total response time: {run_total_duration_ms(run)} ms"
+            + f"    Request tokens: {sum(request_token_estimate(call.get('request') or {}) for call in calls)}"
+            + f"    Response tokens: {sum(response_token_estimate(call.get('response') or {}) for call in calls)}"
         )
         if render_signature == last_render_signature:
             refresh_detail_search_results(scroll_to_active=False)
@@ -737,8 +770,12 @@ def launch_trace_gui(trace_dir: Path, poll_interval: float) -> int:
         last_render_signature = render_signature
         set_panel_text("manifest", json.dumps(manifest, ensure_ascii=False, indent=2))
         if selected_call:
-            set_panel_text("request", json.dumps(request_payload or {}, ensure_ascii=False, indent=2))
-            set_panel_text("response", json.dumps(response_payload or {}, ensure_ascii=False, indent=2))
+            request_meta = dict(request_payload or {})
+            response_meta = dict(response_payload or {})
+            request_meta.setdefault("token_estimate", request_token_estimate(request_meta))
+            response_meta.setdefault("token_estimate", response_token_estimate(response_meta))
+            set_panel_text("request", json.dumps(request_meta, ensure_ascii=False, indent=2))
+            set_panel_text("response", json.dumps(response_meta, ensure_ascii=False, indent=2))
             set_panel_text("preview", build_preview_text(selected_call))
         else:
             set_panel_text("request", "")
@@ -756,12 +793,15 @@ def launch_trace_gui(trace_dir: Path, poll_interval: float) -> int:
             response_payload = call.get("response") or {}
             model = request_payload.get("model") or response_payload.get("model") or "?"
             duration_ms = response_payload.get("duration_ms")
+            request_tokens = request_token_estimate(request_payload)
+            response_tokens = response_token_estimate(response_payload)
             phase_flags = []
             if request_payload:
                 phase_flags.append("REQ")
             if response_payload:
                 phase_flags.append("RESP")
             label = f"Call {call.get('call_index')} | {'/'.join(phase_flags) or 'PENDING'} | {model}"
+            label += f" | tok {request_tokens}/{response_tokens}"
             if duration_ms is not None:
                 label += f" | {duration_ms} ms"
             preview = summarize_call_preview(call)

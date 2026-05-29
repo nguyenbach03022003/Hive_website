@@ -66,3 +66,26 @@ create table if not exists knowledge_items (
   updated_at datetime(3) not null,
   index idx_knowledge_items_updated_at (updated_at)
 );
+
+create table if not exists chat_sessions (
+  id bigint unsigned not null auto_increment primary key,
+  user_id bigint unsigned not null,
+  title varchar(255) not null default '',
+  created_at datetime(3) not null,
+  updated_at datetime(3) not null,
+  constraint fk_chat_sessions_user foreign key (user_id) references users(id) on delete cascade,
+  index idx_chat_sessions_user_updated (user_id, updated_at)
+);
+
+create table if not exists chat_messages (
+  id bigint unsigned not null auto_increment primary key,
+  session_id bigint unsigned not null,
+  role varchar(32) not null,
+  content mediumtext not null,
+  sources_json json null,
+  model varchar(128) not null default '',
+  retrieval_mode varchar(64) not null default '',
+  created_at datetime(3) not null,
+  constraint fk_chat_messages_session foreign key (session_id) references chat_sessions(id) on delete cascade,
+  index idx_chat_messages_session_created (session_id, created_at, id)
+);
