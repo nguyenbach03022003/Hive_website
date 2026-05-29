@@ -9,6 +9,8 @@ roots:
 paths:
   harness_root: "agents/Bee_Agent"
   synthesis_root: "workspace/wiki/synthesis"
+  llm_wiki_project_root: "workspace/llm_wiki/projects/hive-web"
+  llm_wiki_wiki_root: "workspace/llm_wiki/projects/hive-web/wiki"
   website_index: "apps/website/index.html"
   website_styles: "apps/website/styles.css"
   website_app: "apps/website/app.js"
@@ -19,6 +21,7 @@ paths:
   style_search_roots:
     - "apps/website"
     - "workspace/wiki/synthesis"
+    - "workspace/llm_wiki/projects/hive-web/wiki"
 
 artifacts:
   workflow: "agents/Bee_Agent/docs/workflow.md"

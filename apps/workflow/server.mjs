@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readFile, writeFile, mkdir, access } from "node:fs/promises";
+import { readFile, writeFile, mkdir, access, readdir } from "node:fs/promises";
 import { resolve, relative, dirname, basename } from "node:path";
 import { ensureDatabaseExists, execute, one, query, runSqlFile } from "../../shared/mysql.mjs";
 
@@ -14,6 +14,7 @@ const DRAFT_DIR = resolve(ROOT, "workspace", "wiki", "private", "_draft");
 const QUESTION_DIR = resolve(ROOT, "workspace", "wiki", "private", "question_draft");
 const SYNTHESIS_DIR = resolve(ROOT, "workspace", "wiki", "synthesis");
 const REPORT_DIR = resolve(ROOT, "workspace", "report");
+const TRACE_DIR = resolve(REPORT_DIR, "agent_traces");
 const TEST_AGENT_DIR = resolve(ROOT, "agents", "runtime");
 const BUILD_SCRIPT = resolve(ROOT, "apps", "website", "build-pages.mjs");
 const SCHEMA_PATH = resolve(ROOT, "ops", "schema.sql");
@@ -21,6 +22,9 @@ const LLM_WIKI_PROJECT_ROOT = resolve(ROOT, "workspace", "llm_wiki", "projects",
 const LLM_WIKI_INGEST_DIR = resolve(LLM_WIKI_PROJECT_ROOT, "raw", "sources", "hive-web");
 const LLM_WIKI_API_BASE = process.env.LLM_WIKI_API_BASE || "http://127.0.0.1:19828/api/v1";
 const LLM_WIKI_API_TOKEN = process.env.LLM_WIKI_API_TOKEN || "";
+const DEEPSEEK_API_BASE = (process.env.DEEPSEEK_API_BASE || "https://api.deepseek.com").replace(/\/$/, "");
+const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY || "";
+const SEARCH_AGENT_MODEL = process.env.SEARCH_AGENT_MODEL || "deepseek-v4-flash";
 const PORT = Number(process.env.PORT || 8014);
 const SESSION_COOKIE = "hive_web_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -113,6 +117,8 @@ function firstSummary(body) {
     }
     if (clean.startsWith("<!--")) return false;
     if (clean.startsWith("> [!")) return false;
+    if (/^\|.*\|\s*$/.test(clean)) return false;
+    if (/^\|?[\s:-]+\|[\s|:-]*$/.test(clean)) return false;
     if (clean.startsWith(">")) return clean.replace(/^>\s*/, "").length > 24;
     return clean
       && !inCode
@@ -121,6 +127,79 @@ function firstSummary(body) {
       && !/^\d+\.\s+/.test(clean);
   });
   return line ? line.replace(/^>\s*/, "").replace(/[*`]/g, "").slice(0, 240) : "";
+}
+
+function extractWikiLinks(markdown) {
+  const matches = String(markdown || "").match(/\[\[([^[\]]+)\]\]/g) || [];
+  return [...new Set(matches.map((entry) => entry.slice(2, -2).trim()).filter(Boolean))];
+}
+
+function secondTopHeading(body) {
+  const headings = body
+    .split(/\r?\n/)
+    .filter((entry) => entry.startsWith("# "))
+    .map((entry) => entry.slice(2).trim());
+  return headings[1] || "";
+}
+
+function normalizeSourceTitle(title) {
+  return String(title || "").replace(/^Analysis:\s*/i, "").trim();
+}
+
+function deriveWikiPageTitle(frontmatterTitle, body, fallback) {
+  const genericSourceTitle = /^Source:\s+\d{4}-\d{2}-\d{2}-.+\.md$/i.test(String(frontmatterTitle || "").trim());
+  if (genericSourceTitle) {
+    const nextHeading = secondTopHeading(body);
+    if (nextHeading) return normalizeSourceTitle(nextHeading);
+  }
+  return normalizeSourceTitle(String(frontmatterTitle || firstHeading(body, fallback)));
+}
+
+function deriveWikiPageBody(body) {
+  const lines = body.split(/\r?\n/);
+  if (lines[0]?.startsWith("# Source:")) {
+    const nextTopHeadingIndex = lines.findIndex((line, index) => index > 0 && line.startsWith("# "));
+    if (nextTopHeadingIndex > 0) return lines.slice(nextTopHeadingIndex).join("\n").trim();
+  }
+  return body.trim();
+}
+
+function compactText(value = "") {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+function buildExcerpt(body = "", maxLength = 1200) {
+  const excerpt = compactText(
+    deriveWikiPageBody(String(body || ""))
+      .replace(/\[\[([^[\]]+)\]\]/g, "$1")
+      .replace(/`([^`]+)`/g, "$1"),
+  );
+  return excerpt.length > maxLength ? `${excerpt.slice(0, maxLength).trimEnd()}...` : excerpt;
+}
+
+function scoreWikiPageMatch(queryText, page) {
+  const needle = compactText(queryText).toLowerCase();
+  if (!needle) return 0;
+  const haystacks = [
+    compactText(page.title).toLowerCase(),
+    compactText(page.project).toLowerCase(),
+    compactText(page.chip).toLowerCase(),
+    compactText(page.summary).toLowerCase(),
+    compactText(page.body).toLowerCase().slice(0, 4000),
+    compactText(page.relativePath).toLowerCase(),
+  ];
+  let score = 0;
+  for (const haystack of haystacks) {
+    if (!haystack) continue;
+    if (haystack.includes(needle)) score += 8;
+  }
+  const tokens = needle.split(" ").filter((token) => token.length >= 2);
+  for (const token of tokens) {
+    for (const haystack of haystacks) {
+      if (haystack.includes(token)) score += 1;
+    }
+  }
+  return score;
 }
 
 function parseCookies(request) {
@@ -156,6 +235,10 @@ function roleRank(role) {
 
 function sqlDate(value = nowIso()) {
   return value.slice(0, 23).replace("T", " ");
+}
+
+function makeTraceRunId(agent) {
+  return `${nowIso().replace(/[-:.]/g, "").slice(0, 15)}_${agent}_${randomBytes(4).toString("hex")}`;
 }
 
 async function seedUsers() {
@@ -309,15 +392,15 @@ async function createEvent(caseId, actorEmail, eventType, details) {
 
 async function ensureKnowledgeItemsTable() {}
 
-function buildBeePublishPayload({ synthesisPath, llmWikiTarget, mode, status, verification, content }) {
+function buildBeePublishPayload({ sourcePath, llmWikiTarget, mode, status, verification, content }) {
   const { data, body } = parseFrontmatter(content);
-  const title = String(data.name || firstHeading(body, basename(synthesisPath, ".md")));
+  const title = String(data.name || firstHeading(body, basename(sourcePath, ".md")));
   const tags = Array.isArray(data.tags) ? data.tags : [];
   return {
     version: 1,
     published_at: nowIso(),
-    tracking_id: basename(synthesisPath, ".md"),
-    source_path: synthesisPath,
+    tracking_id: basename(sourcePath, ".md"),
+    source_path: sourcePath,
     llm_wiki_target: llmWikiTarget,
     llm_wiki_mode: mode,
     hive_status: status,
@@ -332,7 +415,7 @@ function buildBeePublishPayload({ synthesisPath, llmWikiTarget, mode, status, ve
       tags,
       summary: firstSummary(body),
       body,
-      source_path: synthesisPath,
+      source_path: sourcePath,
     },
   };
 }
@@ -346,7 +429,7 @@ async function writeKnowledgeItemFromBeePayload(payload) {
   await execute(
     `insert into knowledge_items
        (slug, title, type, project, chip, status, tags_json, summary, body, source_path, updated_at)
-     values (?, ?, ?, ?, ?, ?, cast(? as json), ?, ?, ?, ?)
+     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      on duplicate key update
        slug = values(slug),
        title = values(title),
@@ -357,6 +440,7 @@ async function writeKnowledgeItemFromBeePayload(payload) {
        tags_json = values(tags_json),
        summary = values(summary),
        body = values(body),
+       source_path = values(source_path),
        updated_at = values(updated_at)`,
     [
       item.slug,
@@ -372,6 +456,7 @@ async function writeKnowledgeItemFromBeePayload(payload) {
       sqlDate(),
     ],
   );
+  await execute("update knowledge_items set source_path = ? where slug = ?", [item.source_path, item.slug]);
   return item;
 }
 
@@ -386,6 +471,80 @@ async function fileExists(path) {
 
 async function ensureDir(path) {
   await mkdir(path, { recursive: true });
+}
+
+async function listMarkdownFiles(rootDir) {
+  const entries = await readdir(rootDir, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    const absolutePath = resolve(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...await listMarkdownFiles(absolutePath));
+      continue;
+    }
+    if (entry.isFile() && entry.name.endsWith(".md")) files.push(absolutePath);
+  }
+  return files;
+}
+
+async function writeTracePayload(runId, callIndex, phase, payload) {
+  await ensureDir(TRACE_DIR);
+  const suffix = phase === "request" ? "_request.json" : "_response.json";
+  const filename = `${runId}_${String(callIndex).padStart(3, "0")}${suffix}`;
+  await writeFile(resolve(TRACE_DIR, filename), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+}
+
+async function writeBeeTrace({ handoffPath, payload, publishedItem, beePagePath }) {
+  await ensureDir(TRACE_DIR);
+  const runId = makeTraceRunId("bee_agent");
+  const startedAt = nowIso();
+  const manifest = {
+    run_id: runId,
+    started_at_utc: startedAt,
+    agent: "bee_agent",
+    target_file: handoffPath,
+    mode: "live",
+    engine: "workflow_server",
+    trace_dir: relative(ROOT, TRACE_DIR).replace(/\\/g, "/"),
+  };
+  await writeFile(resolve(TRACE_DIR, `${runId}_manifest.json`), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+
+  await writeTracePayload(runId, 1, "request", {
+    run_id: runId,
+    call_index: 1,
+    phase: "request",
+    timestamp_utc: startedAt,
+    agent: "bee_agent",
+    target_file: handoffPath,
+    mode: "live",
+    engine: "workflow_server",
+    model: "internal_publish",
+    temperature: 0,
+    system_prompt: "Publish Hive handoff payload into knowledge_items and rebuild static knowledge pages.",
+    user_message: JSON.stringify(payload, null, 2),
+  });
+
+  const finishedAt = nowIso();
+  await writeTracePayload(runId, 1, "response", {
+    run_id: runId,
+    call_index: 1,
+    phase: "response",
+    timestamp_utc: finishedAt,
+    agent: "bee_agent",
+    target_file: handoffPath,
+    mode: "live",
+    engine: "workflow_server",
+    model: "internal_publish",
+    temperature: 0,
+    duration_ms: Date.parse(finishedAt) - Date.parse(startedAt),
+    response_text: JSON.stringify({
+      ok: true,
+      slug: publishedItem.slug,
+      title: publishedItem.title,
+      source_path: publishedItem.source_path,
+      bee_page_path: beePagePath,
+    }, null, 2),
+  });
 }
 
 async function readTrackedFile(repoRelativePath) {
@@ -453,7 +612,7 @@ async function createRawCase(ownerEmail, filename, content) {
 }
 
 async function runAgent(agent, targetPath, args = []) {
-  const baseArgs = ["runner.py", agent, targetPath, "--mode", "live", ...args];
+  const baseArgs = ["trace_agent.py", agent, String(targetPath), "--mode", "live", "--trace-dir", String(TRACE_DIR), ...args];
   const executables = process.platform === "win32" ? ["py", "python"] : ["python3", "python"];
   let lastError = null;
   for (const executable of executables) {
@@ -472,15 +631,80 @@ async function runAgent(agent, targetPath, args = []) {
   throw lastError || new Error("No Python executable available");
 }
 
+async function readTraceRun(runId) {
+  try {
+    const entries = await readdir(TRACE_DIR);
+    const files = entries
+      .filter((name) => name.startsWith(`${runId}_`) && (name.endsWith("_request.json") || name.endsWith("_response.json")))
+      .sort((left, right) => left.localeCompare(right));
+    const calls = [];
+    for (const name of files) {
+      const payload = JSON.parse(await readFile(resolve(TRACE_DIR, name), "utf8"));
+      const callIndex = Number(payload.call_index || 0);
+      let call = calls.find((item) => item.call_index === callIndex);
+      if (!call) {
+        call = { call_index: callIndex, request: null, response: null };
+        calls.push(call);
+      }
+      if (payload.phase === "request") call.request = payload;
+      if (payload.phase === "response") call.response = payload;
+    }
+    calls.sort((left, right) => left.call_index - right.call_index);
+    return calls;
+  } catch {
+    return [];
+  }
+}
+
+async function readAgentTraces(caseItem, limit = 6) {
+  try {
+    const entries = await readdir(TRACE_DIR);
+    const manifestFiles = entries
+      .filter((name) => name.endsWith("_manifest.json"))
+      .sort((left, right) => right.localeCompare(left));
+    const validTargets = new Set([
+      caseItem.raw_path,
+      caseItem.draft_path,
+      caseItem.synthesis_path,
+      caseItem.handoff_path,
+      caseItem.bee_report_path,
+    ].filter(Boolean));
+    const traces = [];
+    for (const name of manifestFiles) {
+      const manifestPath = resolve(TRACE_DIR, name);
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      if (!validTargets.has(String(manifest.target_file || ""))) continue;
+      traces.push({
+        manifest,
+        calls: await readTraceRun(String(manifest.run_id || "")),
+      });
+      if (traces.length >= limit) break;
+    }
+    return traces;
+  } catch {
+    return [];
+  }
+}
+
 function summarizeExec(result) {
   const stdout = String(result.stdout || "").trim();
   const stderr = String(result.stderr || "").trim();
   return [stdout, stderr].filter(Boolean).join("\n").slice(0, 12000) || "[no output]";
 }
 
-async function refreshArtifacts(caseRow) {
+function extractPrVerdict(details = "") {
+  const match = String(details).match(/^\*\*Verdict:\*\*\s*(PASS|FAIL|CLARIFY)\b/m);
+  return match ? match[1] : "";
+}
+
+async function refreshArtifacts(caseRow, options = {}) {
   const rawAbsolute = resolve(ROOT, caseRow.raw_path);
-  const draftAbsolute = caseRow.draft_path ? resolve(ROOT, caseRow.draft_path) : resolve(DRAFT_DIR, buildDraftFilename(rawAbsolute, todayDate()));
+  const generatedDraftAbsolute = resolve(DRAFT_DIR, buildDraftFilename(rawAbsolute, todayDate()));
+  const trackedDraftAbsolute = caseRow.draft_path ? resolve(ROOT, caseRow.draft_path) : generatedDraftAbsolute;
+  const preferGeneratedDraft = options.preferGeneratedDraft === true;
+  const draftAbsolute = preferGeneratedDraft && await fileExists(generatedDraftAbsolute)
+    ? generatedDraftAbsolute
+    : trackedDraftAbsolute;
   const questionAbsolute = guessQuestionPath(draftAbsolute);
   const synthesisAbsolute = resolve(SYNTHESIS_DIR, basename(draftAbsolute));
   return await updateCase(caseRow.id, {
@@ -494,7 +718,7 @@ async function runDoc(caseId, actor) {
   let caseRow = await getCase(caseId);
   const rawAbsolute = resolve(ROOT, caseRow.raw_path);
   const result = await runAgent("doc", rawAbsolute, ["--date", todayDate()]);
-  caseRow = await refreshArtifacts(caseRow);
+  caseRow = await refreshArtifacts(caseRow, { preferGeneratedDraft: true });
   caseRow = await updateCase(caseId, { current_stage: caseRow.draft_path ? "awaiting_author" : "raw_submitted", last_error: "" });
   await createEvent(caseId, actor.email, "doc_agent", summarizeExec(result));
   return caseRow;
@@ -506,29 +730,33 @@ async function runPr(caseId, actor) {
   const draftAbsolute = resolve(ROOT, caseRow.draft_path);
   const result = await runAgent("pr", draftAbsolute);
   const details = summarizeExec(result);
+  const agentVerdict = extractPrVerdict(details);
   caseRow = await refreshArtifacts(caseRow);
   let currentStage = "awaiting_author";
-  let verdict = caseRow.pr_verdict;
-  if (caseRow.synthesis_path) {
+  let verdict = agentVerdict || caseRow.pr_verdict;
+  if (agentVerdict === "PASS") {
     currentStage = "awaiting_approval";
-    verdict = "PASS";
-  } else if (caseRow.question_path) {
+  } else if (agentVerdict === "CLARIFY") {
     currentStage = "pr_clarify";
-    verdict = details.includes("**Verdict:** FAIL") ? "FAIL" : "CLARIFY";
-  } else if (details.includes("**Verdict:** FAIL")) {
+  } else if (agentVerdict === "FAIL") {
     currentStage = "pr_clarify";
-    verdict = "FAIL";
   }
-  caseRow = await updateCase(caseId, { current_stage: currentStage, pr_verdict: verdict, last_error: "" });
+  caseRow = await updateCase(caseId, {
+    current_stage: currentStage,
+    pr_verdict: verdict,
+    synthesis_path: agentVerdict === "PASS" ? caseRow.synthesis_path : "",
+    last_error: agentVerdict ? "" : "PR verdict not found in agent response",
+  });
   await createEvent(caseId, actor.email, "pr_agent", details);
   return caseRow;
 }
 
 async function approve(caseId, actor) {
   let caseRow = await getCase(caseId);
-  if (!caseRow.synthesis_path) throw Object.assign(new Error("Synthesis note is not ready for approval"), { status: 409 });
+  if (caseRow.pr_verdict !== "PASS") throw Object.assign(new Error("Draft is not ready for approval"), { status: 409 });
+  if (!caseRow.synthesis_path) throw Object.assign(new Error("Approved note is missing"), { status: 409 });
   caseRow = await updateCase(caseId, { current_stage: "approved", approval_status: "approved", last_error: "" });
-  await createEvent(caseId, actor.email, "approval", "Approved for Hive_Agent handoff");
+  await createEvent(caseId, actor.email, "approval", `Approved note for Hive_Agent handoff: ${caseRow.synthesis_path}`);
   return caseRow;
 }
 
@@ -540,12 +768,295 @@ async function callLlmWikiApi(path, options = {}) {
   return response.json();
 }
 
-function renderHiveIngestionRecord({ synthesisPath, llmWikiTarget, title, tags, project, chip, mode, status, handoffPath, rescanCalled, registrationConfirmed }) {
+async function resolveLlmWikiProject() {
+  const projectsPayload = await callLlmWikiApi("/projects");
+  return (projectsPayload.projects || []).find((entry) => resolve(entry.path) === LLM_WIKI_PROJECT_ROOT) || null;
+}
+
+async function confirmLlmWikiIngested({ llmWikiTarget, title, sourcePath }) {
+  const normalizedTarget = String(llmWikiTarget || "").replaceAll("\\", "/");
+  const expectedWikiSourcePath = normalizedTarget
+    ? `wiki/sources/${basename(normalizedTarget)}`
+    : "";
+  try {
+    const projectEntry = await resolveLlmWikiProject();
+    if (!projectEntry?.id) {
+      throw Object.assign(new Error("llm_wiki project 'hive-web' is not registered in the local runtime"), { status: 409 });
+    }
+
+    const queries = [
+      llmWikiTarget,
+      title,
+      basename(sourcePath || "", ".md"),
+    ].filter(Boolean);
+
+    for (const queryText of queries) {
+      const payload = await callLlmWikiApi(`/projects/${encodeURIComponent(projectEntry.id)}/search`, {
+        method: "POST",
+        body: JSON.stringify({ query: queryText, topK: 8, includeContent: false }),
+      });
+      for (const result of payload.results || []) {
+        const resultPath = String(result?.path || "").replaceAll("\\", "/");
+        if (
+          resultPath === normalizedTarget
+          || resultPath === expectedWikiSourcePath
+          || resultPath.endsWith(`/${basename(normalizedTarget)}`)
+        ) {
+          return { projectEntry, resultPath };
+        }
+      }
+    }
+  } catch (error) {
+    const fallbackAbsolutePath = expectedWikiSourcePath ? resolve(LLM_WIKI_PROJECT_ROOT, expectedWikiSourcePath) : "";
+    if (fallbackAbsolutePath && await fileExists(fallbackAbsolutePath)) {
+      return {
+        projectEntry: null,
+        resultPath: expectedWikiSourcePath,
+        readiness: "disk-fallback",
+      };
+    }
+    if (error?.status) throw error;
+    throw Object.assign(new Error(`llm_wiki readiness check failed: ${error.message || "unknown error"}`), { status: 409 });
+  }
+
+  const fallbackAbsolutePath = expectedWikiSourcePath ? resolve(LLM_WIKI_PROJECT_ROOT, expectedWikiSourcePath) : "";
+  if (fallbackAbsolutePath && await fileExists(fallbackAbsolutePath)) {
+    return {
+      projectEntry: null,
+      resultPath: expectedWikiSourcePath,
+      readiness: "disk-fallback",
+    };
+  }
+  throw Object.assign(new Error("llm_wiki has not ingested this note yet, and no published wiki page exists on disk yet"), { status: 409 });
+}
+
+async function loadLlmWikiPublishedPage({ llmWikiTarget, title, sourcePath }) {
+  const match = await confirmLlmWikiIngested({ llmWikiTarget, title, sourcePath });
+  const absolutePath = resolve(LLM_WIKI_PROJECT_ROOT, match.resultPath);
+  return loadLlmWikiPageByAbsolutePath(absolutePath);
+}
+
+async function loadLlmWikiPageByAbsolutePath(absolutePath) {
+  const content = await readFile(absolutePath, "utf8");
+  const { data, body } = parseFrontmatter(content);
+  const normalizedBody = deriveWikiPageBody(body);
+  const derivedTitle = deriveWikiPageTitle(data.title, body, basename(absolutePath, ".md"));
+  return {
+    relativePath: relative(ROOT, absolutePath).replaceAll("\\", "/"),
+    title: derivedTitle,
+    type: String(data.type || "source"),
+    project: String(data.project || ""),
+    chip: String(data.chip || ""),
+    status: String(data.status || "review"),
+    tags: Array.isArray(data.tags) ? data.tags : [],
+    body: normalizedBody,
+    summary: firstSummary(normalizedBody),
+    links: extractWikiLinks(normalizedBody),
+  };
+}
+
+async function searchLlmWikiPages(queryText, limit = 5) {
+  const pages = [];
+  const seen = new Set();
+
+  try {
+    const projectEntry = await resolveLlmWikiProject();
+    if (!projectEntry?.id) {
+      throw Object.assign(new Error("llm_wiki project 'hive-web' is not registered in the local runtime"), { status: 409 });
+    }
+
+    const payload = await callLlmWikiApi(`/projects/${encodeURIComponent(projectEntry.id)}/search`, {
+      method: "POST",
+      body: JSON.stringify({ query: queryText, topK: limit, includeContent: false }),
+    });
+
+    for (const result of payload.results || []) {
+      const rawPath = String(result?.path || "").replaceAll("\\", "/").trim();
+      if (!rawPath || seen.has(rawPath)) continue;
+      const absolutePath = resolve(LLM_WIKI_PROJECT_ROOT, rawPath);
+      if (!ensureWithinRoot(absolutePath, LLM_WIKI_PROJECT_ROOT) || !await fileExists(absolutePath)) continue;
+      const page = await loadLlmWikiPageByAbsolutePath(absolutePath);
+      pages.push({
+        slug: slugify(page.title),
+        title: page.title,
+        type: page.type,
+        project: page.project,
+        chip: page.chip,
+        status: page.status,
+        source_path: page.relativePath,
+        summary: page.summary,
+        excerpt: buildExcerpt(page.body),
+      });
+      seen.add(rawPath);
+      if (pages.length >= limit) return pages;
+    }
+  } catch {}
+
+  if (pages.length >= limit) {
+    return pages.slice(0, limit);
+  }
+
+  const markdownFiles = await listMarkdownFiles(resolve(LLM_WIKI_PROJECT_ROOT, "wiki"));
+  const scored = [];
+  for (const absolutePath of markdownFiles) {
+    const page = await loadLlmWikiPageByAbsolutePath(absolutePath);
+    const score = scoreWikiPageMatch(queryText, page);
+    if (score <= 0) continue;
+    scored.push({ score, page });
+  }
+  scored.sort((left, right) => right.score - left.score || left.page.relativePath.localeCompare(right.page.relativePath));
+  for (const item of scored.slice(0, limit)) {
+    pages.push({
+      slug: slugify(item.page.title),
+      title: item.page.title,
+      type: item.page.type,
+      project: item.page.project,
+      chip: item.page.chip,
+      status: item.page.status,
+      source_path: item.page.relativePath,
+      summary: item.page.summary,
+      excerpt: buildExcerpt(item.page.body),
+    });
+  }
+  return pages;
+}
+
+async function askKnowledgeAgent(question) {
+  const trimmedQuestion = String(question || "").trim();
+  if (!trimmedQuestion) {
+    throw Object.assign(new Error("Question is required"), { status: 400 });
+  }
+  if (!DEEPSEEK_API_KEY) {
+    throw Object.assign(new Error("DEEPSEEK_API_KEY is not configured"), { status: 503 });
+  }
+
+  const sources = await searchLlmWikiPages(trimmedQuestion, 5);
+  if (!sources.length) {
+    return {
+      answer: "No matching llm_wiki context was found for that question.",
+      sources: [],
+      model: SEARCH_AGENT_MODEL,
+      retrieval_mode: "llm_wiki",
+    };
+  }
+
+  const contextBlocks = sources.map((source, index) => [
+    `[Source ${index + 1}]`,
+    `Title: ${source.title}`,
+    `Type: ${source.type || ""}`,
+    `Project: ${source.project || ""}`,
+    `Chip: ${source.chip || ""}`,
+    `Path: ${source.source_path}`,
+    `Summary: ${source.summary || ""}`,
+    `Excerpt: ${source.excerpt || ""}`,
+  ].join("\n")).join("\n\n");
+
+  const response = await fetch(`${DEEPSEEK_API_BASE}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${DEEPSEEK_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: SEARCH_AGENT_MODEL,
+      temperature: 0.1,
+      messages: [
+        {
+          role: "system",
+          content: [
+            "You answer user questions using only retrieved llm_wiki context.",
+            "Do not invent facts outside the provided sources.",
+            "If the sources are insufficient, say that directly.",
+            "Cite sources inline as [Source N] and keep the answer concise.",
+          ].join(" "),
+        },
+        {
+          role: "user",
+          content: `Question:\n${trimmedQuestion}\n\nRetrieved llm_wiki context:\n\n${contextBlocks}`,
+        },
+      ],
+    }),
+  });
+  if (!response.ok) {
+    throw Object.assign(new Error(`DeepSeek API failed: ${response.status}`), { status: 502 });
+  }
+
+  const payload = await response.json();
+  const answer = String(payload?.choices?.[0]?.message?.content || "").trim();
+  if (!answer) {
+    throw Object.assign(new Error("Search agent returned an empty answer"), { status: 502 });
+  }
+
+  return {
+    answer,
+    sources,
+    model: SEARCH_AGENT_MODEL,
+    retrieval_mode: "llm_wiki",
+  };
+}
+
+async function findLlmWikiPageByLinkTarget(linkTarget) {
+  const markdownFiles = await listMarkdownFiles(resolve(LLM_WIKI_PROJECT_ROOT, "wiki"));
+  const exactSlug = String(linkTarget || "").trim().toLowerCase();
+  for (const absolutePath of markdownFiles) {
+    const stem = basename(absolutePath, ".md").toLowerCase();
+    if (stem === exactSlug) return absolutePath;
+  }
+  for (const absolutePath of markdownFiles) {
+    const content = await readFile(absolutePath, "utf8");
+    const { data, body } = parseFrontmatter(content);
+    const derivedTitle = deriveWikiPageTitle(data.title, body, basename(absolutePath, ".md"));
+    if (slugify(derivedTitle) === exactSlug) return absolutePath;
+  }
+  return null;
+}
+
+async function knowledgeItemExistsForWikiPage(wikiPage) {
+  const rows = await query(
+    "select id from knowledge_items where slug = ? or source_path = ? limit 1",
+    [slugify(wikiPage.title), wikiPage.relativePath],
+  );
+  return rows.length > 0;
+}
+
+async function publishLlmWikiPageToKnowledge(wikiPage, basePayload) {
+  return writeKnowledgeItemFromBeePayload({
+    ...basePayload,
+    item: {
+      ...basePayload.item,
+      slug: slugify(wikiPage.title),
+      title: wikiPage.title,
+      type: wikiPage.type,
+      project: wikiPage.project,
+      chip: wikiPage.chip,
+      status: wikiPage.status,
+      tags: wikiPage.tags,
+      summary: wikiPage.summary,
+      body: wikiPage.body,
+      source_path: wikiPage.relativePath,
+    },
+  });
+}
+
+async function publishMissingLinkedWikiPages(wikiPage, basePayload) {
+  const published = [];
+  for (const linkTarget of wikiPage.links || []) {
+    const absolutePath = await findLlmWikiPageByLinkTarget(linkTarget);
+    if (!absolutePath) continue;
+    const linkedPage = await loadLlmWikiPageByAbsolutePath(absolutePath);
+    if (await knowledgeItemExistsForWikiPage(linkedPage)) continue;
+    const item = await publishLlmWikiPageToKnowledge(linkedPage, basePayload);
+    published.push({ slug: item.slug, source_path: item.source_path });
+  }
+  return published;
+}
+
+function renderHiveIngestionRecord({ sourcePath, llmWikiTarget, title, tags, project, chip, mode, status, handoffPath, rescanCalled, registrationConfirmed }) {
   return [
     `# Hive Ingestion Record: ${title}`,
     "",
-    `- Source file: \`${synthesisPath}\``,
-    `- Tracking ID: \`${basename(synthesisPath, ".md")}\``,
+    `- Source file: \`${sourcePath}\``,
+    `- Tracking ID: \`${basename(sourcePath, ".md")}\``,
     `- Status: \`${status}\``,
     `- Accepted note name: \`${title}\``,
     `- Tags: [${tags.join(", ")}]`,
@@ -589,13 +1100,13 @@ async function loadBeePublishPayload(caseRow) {
   } catch {}
 
   if (!caseRow.synthesis_path) {
-    throw Object.assign(new Error("Legacy Hive handoff is not valid JSON and no synthesis note is available for recovery"), { status: 409 });
+    throw Object.assign(new Error("Legacy Hive handoff is not valid JSON and no approved note is available for recovery"), { status: 409 });
   }
 
   const synthesisAbsolute = resolve(ROOT, caseRow.synthesis_path);
   const synthesisContent = await readFile(synthesisAbsolute, "utf8");
   const recoveredPayload = buildBeePublishPayload({
-    synthesisPath: caseRow.synthesis_path,
+    sourcePath: caseRow.synthesis_path,
     llmWikiTarget: caseRow.llm_wiki_path || "",
     mode: caseRow.llm_wiki_mode || "file-only",
     status: "pending-host-sync",
@@ -609,7 +1120,8 @@ async function loadBeePublishPayload(caseRow) {
 
 async function runHive(caseId, actor) {
   let caseRow = await getCase(caseId);
-  if (!caseRow.synthesis_path) throw Object.assign(new Error("No accepted synthesis note is available"), { status: 409 });
+  if (caseRow.pr_verdict !== "PASS") throw Object.assign(new Error("Approved note has not passed PR_Agent yet"), { status: 409 });
+  if (!caseRow.synthesis_path) throw Object.assign(new Error("No approved note is available for Hive handoff"), { status: 409 });
   const synthesisAbsolute = resolve(ROOT, caseRow.synthesis_path);
   const synthesisContent = await readFile(synthesisAbsolute, "utf8");
   const { data, body } = parseFrontmatter(synthesisContent);
@@ -627,23 +1139,23 @@ async function runHive(caseId, actor) {
   let rescanCalled = "not-available";
   let registrationConfirmed = "pending";
   try {
-    const projectsPayload = await callLlmWikiApi("/projects");
-    const projectEntry = (projectsPayload.projects || []).find((entry) => resolve(entry.path) === LLM_WIKI_PROJECT_ROOT);
+    const projectEntry = await resolveLlmWikiProject();
     if (projectEntry) {
       await callLlmWikiApi(`/projects/${encodeURIComponent(projectEntry.id)}/sources/rescan`, { method: "POST", body: "{}" });
       mode = "API-assisted";
       status = "simulated";
       rescanCalled = "yes";
+      registrationConfirmed = "yes";
     }
   } catch {}
 
   const hiveReportRelative = `workspace/report/hive_ingestion_${basename(caseRow.synthesis_path)}`;
   const handoffRelative = `workspace/report/hive_handoff_${basename(caseRow.synthesis_path, ".md")}.json`;
   const verification = mode === "API-assisted"
-    ? "accepted note staged and llm_wiki rescan requested"
-    : "accepted note staged into llm_wiki workspace/raw/sources pending later rescan";
+    ? "approved note staged and llm_wiki rescan requested"
+    : "approved note staged into llm_wiki workspace/raw/sources pending later rescan";
   const beePublishPayload = buildBeePublishPayload({
-    synthesisPath: caseRow.synthesis_path,
+    sourcePath: caseRow.synthesis_path,
     llmWikiTarget,
     mode,
     status,
@@ -651,7 +1163,7 @@ async function runHive(caseId, actor) {
     content: synthesisContent,
   });
   await writeTrackedFile(hiveReportRelative, renderHiveIngestionRecord({
-    synthesisPath: caseRow.synthesis_path,
+    sourcePath: caseRow.synthesis_path,
     llmWikiTarget,
     title,
     tags,
@@ -679,25 +1191,60 @@ async function runHive(caseId, actor) {
 async function runBee(caseId, actor) {
   let caseRow = await getCase(caseId);
   const { payload: publishPayload, handoffPath } = await loadBeePublishPayload(caseRow);
-  const publishedItem = await writeKnowledgeItemFromBeePayload(publishPayload);
+  const wikiPage = await loadLlmWikiPublishedPage({
+    llmWikiTarget: caseRow.llm_wiki_path || publishPayload.llm_wiki_target || "",
+    title: publishPayload?.item?.title || "",
+    sourcePath: publishPayload?.source_path || caseRow.synthesis_path || "",
+  });
+  const normalizedPayload = {
+    ...publishPayload,
+    item: {
+      ...publishPayload.item,
+      slug: slugify(wikiPage.title),
+      title: wikiPage.title,
+      type: wikiPage.type,
+      project: wikiPage.project || publishPayload.item.project,
+      chip: wikiPage.chip || publishPayload.item.chip,
+      status: wikiPage.status || publishPayload.item.status,
+      tags: wikiPage.tags,
+      summary: wikiPage.summary,
+      body: wikiPage.body,
+      source_path: wikiPage.relativePath,
+    },
+  };
+  const publishedItem = await publishLlmWikiPageToKnowledge(wikiPage, normalizedPayload);
+  const relatedPublished = await publishMissingLinkedWikiPages(wikiPage, normalizedPayload);
   await execFileAsync("node", [BUILD_SCRIPT], { cwd: ROOT, env: process.env, maxBuffer: 20 * 1024 * 1024 });
   const beePagePath = `apps/website/knowledge/${publishedItem.slug}/index.html`;
-  const beeReportRelative = `workspace/report/coding_report_${basename(caseRow.synthesis_path)}`;
+  try {
+    await writeBeeTrace({
+      handoffPath,
+      payload: normalizedPayload,
+      publishedItem,
+      beePagePath,
+    });
+  } catch (error) {
+    console.warn("Failed to write Bee trace", error);
+  }
+  const beeReportRelative = `workspace/report/coding_report_${basename(caseRow.synthesis_path || publishPayload.source_path || "note.md")}`;
   const beeReportContent = [
     "# Bee_Agent Execution Report",
     "",
     "## Input",
     "",
     `- Hive handoff payload: ${handoffPath}`,
+    `- llm_wiki page: ${wikiPage.relativePath}`,
     `- Source note: ${publishPayload.source_path}`,
     `- Published record slug: ${publishedItem.slug}`,
     `- Auto-published page: ${beePagePath}`,
+    `- Related pages published: ${relatedPublished.length}`,
     "",
     "## Result",
     "",
     "- Status: COMPLETE",
-    `- Knowledge source: Hive_Agent handoff payload`,
+    `- Knowledge source: llm_wiki published page`,
     `- Published: ${beePagePath}`,
+    ...relatedPublished.map((entry) => `- Published related: ${entry.slug} (${entry.source_path})`),
     "",
   ].join("\n");
   await writeTrackedFile(beeReportRelative, beeReportContent);
@@ -726,6 +1273,7 @@ async function caseToJson(row, includeFiles = false) {
       handoff: await readTrackedFile(item.handoff_path),
       bee_report: await readTrackedFile(item.bee_report_path),
     },
+    trace_runs: await readAgentTraces(item),
   };
 }
 
@@ -774,6 +1322,11 @@ async function handle(request, response) {
         ...row,
         tags: typeof row.tags_json === "string" ? JSON.parse(row.tags_json || "[]") : (row.tags_json || []),
       })));
+      return;
+    }
+    if (request.method === "POST" && pathname === "/api/knowledge/ask") {
+      const body = await readJson(request);
+      sendJson(response, 200, await askKnowledgeAgent(body.question));
       return;
     }
     if (request.method === "GET" && pathname === "/api/auth/session") {

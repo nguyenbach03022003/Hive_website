@@ -36,6 +36,13 @@ export function getPool() {
   return pool;
 }
 
+export async function closePool() {
+  if (!pool) return;
+  const activePool = pool;
+  pool = undefined;
+  await activePool.end();
+}
+
 export async function query(sql, params = []) {
   const [rows] = await getPool().query(sql, params);
   return rows;

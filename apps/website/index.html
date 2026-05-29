@@ -204,7 +204,18 @@
 
   <div class="search-modal" data-search-modal hidden>
     <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search">
-      <input id="search-input" type="search" placeholder="Search title, project, tag, body..." autocomplete="off">
+      <div class="search-input-row">
+        <input id="search-input" type="search" placeholder="Search title, project, tag, body..." autocomplete="off">
+        <button class="button" type="button" id="ask-agent-button">Ask agent</button>
+      </div>
+      <div class="search-agent" id="search-agent-panel" hidden>
+        <div class="search-agent-head">
+          <strong>Agent answer</strong>
+          <span id="search-agent-status">Idle</span>
+        </div>
+        <div class="search-agent-answer" id="search-agent-answer"></div>
+        <div class="search-agent-sources" id="search-agent-sources"></div>
+      </div>
       <div class="search-results" id="search-results"></div>
     </div>
   </div>

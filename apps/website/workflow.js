@@ -140,7 +140,7 @@ function renderSummary() {
     : [
       { id: "run-doc", label: "Run Doc_Agent" },
       { id: "run-pr", label: "Run PR_Agent", disabled: !item.draft_path },
-      { id: "approve", label: "Approve", disabled: !item.synthesis_path || !canApprove() },
+      { id: "approve", label: "Approve Note", disabled: item.pr_verdict !== "PASS" || !item.synthesis_path || !canApprove() },
       { id: "run-hive", label: "Run Hive_Agent", disabled: item.current_stage !== "approved" && item.current_stage !== "hive_staged" },
       { id: "run-bee", label: "Run Bee_Agent", disabled: !["approved", "hive_staged", "published"].includes(item.current_stage) || !canManagePublishing() },
     ];
@@ -155,6 +155,33 @@ function renderSummary() {
 function fillEditor(id, value) {
   const node = document.getElementById(id);
   if (node) node.value = value || "";
+}
+
+function formatTraceRuns(traceRuns = []) {
+  if (!traceRuns.length) return "";
+  return traceRuns.map((trace, index) => {
+    const lines = [
+      `######## TRACE RUN ${index + 1} ########`,
+      `Run ID: ${trace.manifest?.run_id || ""}`,
+      `Agent: ${trace.manifest?.agent || ""}`,
+      `Target: ${trace.manifest?.target_file || ""}`,
+      `Mode: ${trace.manifest?.mode || ""}`,
+      `Engine: ${trace.manifest?.engine || ""}`,
+      `Started: ${trace.manifest?.started_at_utc || ""}`,
+      "",
+    ];
+
+    (trace.calls || []).forEach((call) => {
+      lines.push(`===== CALL ${call.call_index || "?"} REQUEST =====`);
+      lines.push(JSON.stringify(call.request || {}, null, 2));
+      lines.push("");
+      lines.push(`===== CALL ${call.call_index || "?"} RESPONSE =====`);
+      lines.push(JSON.stringify(call.response || {}, null, 2));
+      lines.push("");
+    });
+
+    return lines.join("\n").trim();
+  }).join("\n\n");
 }
 
 function setPaneVisibility(contentId, emptyId, hasContent) {
@@ -198,7 +225,7 @@ function switchTab(name) {
 function parseQuestionBlocks(content = "") {
   const source = String(content || "");
   const items = [];
-  const questionRegex = /\*\*(Q\d+:\s.+?)\*\*\r?\n\*\*Answer:\*\*\s*(.*?)\r?\n(?:\*\*Reasoning(?:\s*\([^)]*\))?:\*\*\s*(.*?)(?=\r?\n\*\*Q\d+:|\r?\n##\s+Author's Answers|\r?\n---|$))?/gs;
+  const questionRegex = /\*\*((?:Q\d+|QN):\s.+?)\*\*\r?\n\*\*Answer:\*\*\s*(.*?)\r?\n(?:\*\*Reasoning(?:\s*\([^)]*\))?:\*\*\s*(.*?)(?=\r?\n\*\*(?:Q\d+|QN):|\r?\n##\s+Author's Answers|\r?\n---|$))?/gs;
   let match;
 
   while ((match = questionRegex.exec(source))) {
@@ -206,7 +233,7 @@ function parseQuestionBlocks(content = "") {
     const question = match[1].trim();
     const answer = (match[2] || "").trim();
     const reasoning = (match[3] || "").trim();
-    const idMatch = question.match(/^(Q\d+):/);
+    const idMatch = question.match(/^((?:Q\d+|QN)):/);
     items.push({
       id: idMatch ? idMatch[1] : `Q${items.length + 1}`,
       question,
@@ -218,8 +245,10 @@ function parseQuestionBlocks(content = "") {
   }
 
   const noteMatch = source.match(/## Author's Answers[\s\S]*$/);
+  const firstQuestionIndex = items.length ? source.indexOf(items[0].block) : -1;
   return {
     items,
+    prefix: firstQuestionIndex >= 0 ? source.slice(0, firstQuestionIndex).trimEnd() : source.trimEnd(),
     note: noteMatch ? noteMatch[0] : "",
   };
 }
@@ -233,17 +262,25 @@ function questionStatusLabel(item) {
   return item.answer ? "Answered" : "Open";
 }
 
-function serializeQuestionContent(model, originalContent) {
-  let next = String(originalContent || "");
-  model.items.forEach((item) => {
-    const reasoningLine = item.block.includes("**Reasoning")
-      ? `\n**Reasoning (Required if No):** ${item.reasoning || "[Provide technical justification here ONLY if you answered No]"}`
-      : "";
-    const replacement = `**${item.question}**\n**Answer:** ${item.answer || answerPlaceholder(item)}${reasoningLine}`;
-    next = next.replace(item.block, replacement);
-    item.block = replacement;
-  });
-  return next;
+function renderQuestionBlock(item) {
+  const lines = [
+    `**${item.question}**`,
+    `**Answer:** ${item.answer || answerPlaceholder(item)}`,
+  ];
+  if (item.block.includes("**Reasoning")) {
+    lines.push(`**Reasoning (Required if No):** ${item.reasoning || "[Provide technical justification here ONLY if you answered No]"}`);
+  }
+  return lines.join("\n");
+}
+
+function serializeQuestionContent(model) {
+  const questionSection = model.items.map((item) => {
+    const rendered = renderQuestionBlock(item);
+    item.block = rendered;
+    return rendered;
+  }).join("\n\n");
+
+  return [model.prefix, questionSection, model.note].filter(Boolean).join("\n\n").trimEnd();
 }
 
 function answerPlaceholder(item) {
@@ -262,7 +299,7 @@ function buildQuestionQuiz(content) {
   }
 
   const syncTextarea = () => {
-    textarea.value = serializeQuestionContent(model, content);
+    textarea.value = serializeQuestionContent(model);
   };
 
   quiz.innerHTML = `
@@ -353,39 +390,51 @@ function renderDetail() {
   const item = state.selectedCase;
   renderSummary();
   if (!item) {
-    ["raw-content", "draft-content", "question-content", "synthesis-content", "hive-content", "bee-content"].forEach((id) => fillEditor(id, ""));
+    ["raw-content", "draft-content", "question-content", "synthesis-content", "hive-content", "bee-content", "trace-content"].forEach((id) => fillEditor(id, ""));
     setLabel("raw-path-label", "", "Not created");
     setLabel("draft-path-label", "", "Not generated");
     setLabel("question-path-label", "", "No question file");
     setLabel("synthesis-path-label", "", "No synthesis yet");
     setLabel("hive-path-label", "", "No Hive handoff");
     setLabel("bee-path-label", "", "No publish report");
+    setLabel("trace-label", "", "No trace yet");
     buildQuestionQuiz("");
     setPaneVisibility("synthesis-content", "synthesis-empty", false);
     setPaneVisibility("hive-content", "hive-empty", false);
     setPaneVisibility("bee-content", "bee-empty", false);
+    setPaneVisibility("trace-content", "trace-empty", false);
     return;
   }
+  const hasApprovedNote = item.pr_verdict === "PASS" && Boolean(item.synthesis_path);
   fillEditor("raw-content", item.files?.raw);
   fillEditor("draft-content", item.files?.draft);
   fillEditor("question-content", item.files?.question);
   fillEditor("synthesis-content", item.files?.synthesis);
   fillEditor("hive-content", item.files?.hive_report || item.files?.handoff);
   fillEditor("bee-content", item.files?.bee_report);
+  fillEditor("trace-content", formatTraceRuns(item.trace_runs || []));
   setLabel("raw-path-label", item.raw_path, "Not created");
-  setLabel("draft-path-label", item.draft_path, "Not generated");
-  setLabel("question-path-label", item.question_path, "No question file");
-  setLabel("synthesis-path-label", item.synthesis_path, "No synthesis yet");
+  setLabel("draft-path-label", hasApprovedNote ? (item.synthesis_path || item.draft_path) : item.draft_path, hasApprovedNote ? "No approved note yet" : "Not generated");
+  setLabel(
+    "question-path-label",
+    hasApprovedNote && item.question_path ? `${item.question_path} (archived after approved note)` : item.question_path,
+    hasApprovedNote ? "No active question file" : "No question file",
+  );
+  setLabel("synthesis-path-label", item.synthesis_path, "No approved note yet");
   setLabel("hive-path-label", item.hive_report_path || item.handoff_path, "No Hive handoff");
   setLabel("bee-path-label", item.bee_report_path || item.bee_page_path, "No publish report");
+  setLabel("trace-label", item.trace_runs?.[0]?.manifest?.run_id, "No trace yet");
   setPaneVisibility("synthesis-content", "synthesis-empty", Boolean(item.files?.synthesis));
   setPaneVisibility("hive-content", "hive-empty", Boolean(item.files?.hive_report || item.files?.handoff));
   setPaneVisibility("bee-content", "bee-empty", Boolean(item.files?.bee_report));
-  buildQuestionQuiz(item.files?.question || "");
+  setPaneVisibility("trace-content", "trace-empty", Boolean(item.trace_runs?.length));
+  buildQuestionQuiz(hasApprovedNote ? "" : (item.files?.question || ""));
 
   document.getElementById("save-draft-button").disabled = !item.draft_path;
-  document.getElementById("save-question-button").disabled = !item.draft_path;
-  document.getElementById("save-question-button").textContent = isOperator() ? "Save Answers" : "Save Questions";
+  document.getElementById("save-question-button").disabled = !item.draft_path || hasApprovedNote;
+  document.getElementById("save-question-button").textContent = hasApprovedNote
+    ? "Archived after approval"
+    : (isOperator() ? "Save Answers" : "Save Questions");
   if (!isOperator()) renderEvents();
 }
 
@@ -480,7 +529,10 @@ async function performAction(action) {
     });
     await loadCases(payload.case.id);
     if (action === "run-doc") switchTab("draft");
-    if (action === "run-pr" && state.selectedCase?.question_path) switchTab("qa");
+    if (action === "run-pr") {
+      if (payload.case.pr_verdict === "PASS") switchTab("synthesis");
+      else if (payload.case.question_path) switchTab("qa");
+    }
     setStatus(isOperator() && action === "run-pr" ? "Submission completed." : `${action} completed.`);
   } catch (error) {
     setStatus(error.message, true);

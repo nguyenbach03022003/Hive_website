@@ -30,6 +30,7 @@ class RunnerConfig:
     drafts_dir: Path
     questions_dir: Path
     synthesis_dir: Path
+    llm_wiki_project_root: Path
     reports_dir: Path
     stack_file: Path
     doc_agent_dir: Path
@@ -50,6 +51,7 @@ def build_default_config(
         drafts_dir=(output_dir or private_root / "_draft").resolve(),
         questions_dir=(private_root / "question_draft").resolve(),
         synthesis_dir=(synthesis_dir or REPO_ROOT / "workspace" / "wiki" / "synthesis").resolve(),
+        llm_wiki_project_root=(REPO_ROOT / "workspace" / "llm_wiki" / "projects" / "hive-web").resolve(),
         reports_dir=(report_dir or REPO_ROOT / "workspace" / "report").resolve(),
         stack_file=(SCRIPT_DIR / "sample_stack.md").resolve(),
         doc_agent_dir=(AGENTS_DIR / "Doc_Agent").resolve(),
@@ -189,7 +191,7 @@ def llm_wiki_api_base() -> str:
 
 
 def llm_wiki_api_token() -> str:
-    return os.environ.get("LLM_WIKI_API_TOKEN", "hiveweb-local-token")
+    return os.environ.get("LLM_WIKI_API_TOKEN", "mindhive-local-token")
 
 
 def llm_wiki_project_id() -> str:
@@ -369,6 +371,7 @@ def build_coding_tool_outputs(
     nearby_synthesis = list_relative_files(config.synthesis_dir, "*.md", limit=5)
     knowledge_pages = list_relative_files(config.website_dir / "knowledge", "index.html", limit=5)
     knowledge_dirs = list_relative_entries(config.website_dir / "knowledge", limit=5)
+    llm_wiki_pages = list_relative_files(config.llm_wiki_project_root / "wiki", "*.md", limit=8)
 
     changed_sections = []
     for path in changed_paths[:6]:
@@ -380,6 +383,8 @@ def build_coding_tool_outputs(
     return (
         f"- read_harness_config:\n"
         f"  synthesis_root: {format_repo_relative_or_absolute(config.synthesis_dir)}\n"
+        f"  llm_wiki_project_root: {format_repo_relative_or_absolute(config.llm_wiki_project_root)}\n"
+        f"  llm_wiki_wiki_root: {format_repo_relative_or_absolute(config.llm_wiki_project_root / 'wiki')}\n"
         f"  website_root: {format_repo_relative_or_absolute(config.website_dir)}\n"
         f"  knowledge_pages_root: {format_repo_relative_or_absolute(config.website_dir / 'knowledge')}\n"
         f"  database_file: {format_repo_relative_or_absolute(config.database_path)}\n"
@@ -395,6 +400,8 @@ def build_coding_tool_outputs(
         + ("\n".join(f"    - {item}" for item in knowledge_dirs) if knowledge_dirs else "    - [none]") + "\n"
         + f"  generated_pages:\n"
         + ("\n".join(f"    - {item}" for item in knowledge_pages) if knowledge_pages else "    - [none]") + "\n"
+        + f"  llm_wiki_pages:\n"
+        + ("\n".join(f"    - {item}" for item in llm_wiki_pages) if llm_wiki_pages else "    - [none]") + "\n"
         + f"- read_repository_files:\n"
         + "\n".join(website_sections) + "\n"
         + f"- changed_files_since_last_turn:\n"
@@ -527,6 +534,11 @@ def build_pr_system_prompt(config: RunnerConfig) -> str:
     """
 
 
+def pr_agent_model(config: RunnerConfig) -> str:
+    config_yaml = read_file(config.pr_agent_dir / "config.yaml") or ""
+    return extract_config_value(config_yaml, "model") or "deepseek-v4-pro"
+
+
 def build_coding_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> str:
     readme_md = read_file(config.coding_agent_dir / "README.md") or ""
     config_yaml = read_file(config.coding_agent_dir / "config.yaml") or ""
@@ -560,10 +572,11 @@ def build_coding_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> 
     {conventions_md}
 
     RUNTIME CONTRACT:
-    - Input is a PR_Agent-accepted synthesis note from workspace/wiki/synthesis.
-    - Add the accepted synthesis to the existing HIVE_WEB website.
+    - Input is a PR_Agent-accepted synthesis note, but website publishing should prefer the corresponding page already ingested under workspace/llm_wiki/projects/hive-web/wiki when available.
+    - Add the accepted note to the existing HIVE_WEB website through the current llm_wiki-backed publish flow.
     - Use apps/website/ as the style source; do not create a separate visual style.
-    - Prefer the existing workspace/wiki/synthesis -> MySQL knowledge_items -> apps/website/knowledge pipeline.
+    - Prefer the existing llm_wiki page -> MySQL knowledge_items -> apps/website/knowledge pipeline over publishing the raw synthesis body.
+    - Preserve live wiki connections: if the selected llm_wiki page references existing [[wikilinks]], keep them renderable and publish linked pages when they are missing from the website dataset.
     - Emit file writes with fenced coding_agent_tool JSON blocks only.
     - Default website target: {format_repo_relative(config.website_dir)}
 
@@ -684,7 +697,7 @@ def extract_question_blocks(review_output: str) -> list[str]:
     if blocks:
         return blocks
 
-    qn_matches = list(re.finditer(r"(?m)^\*\*Q\d+:\s*.+?(?=^\*\*Q\d+:\s*|\Z)", section, re.DOTALL))
+    qn_matches = list(re.finditer(r"(?m)^\*\*(?:Q\d+|QN):\s*.+?(?=^\*\*(?:Q\d+|QN):\s*|\Z)", section, re.DOTALL))
     for match in qn_matches:
         block = match.group(0).strip()
         if block:
@@ -838,14 +851,13 @@ def extract_finalized_draft(review_output: str) -> str | None:
     return None
 
 
+def extract_pr_verdict(review_output: str) -> str | None:
+    match = re.search(r"(?m)^\*\*Verdict:\*\*\s*(PASS|FAIL|CLARIFY)\b", review_output)
+    return match.group(1) if match else None
+
+
 def extract_frontmatter_author(text: str | None) -> str | None:
-    if not text:
-        return None
-    match = re.search(r"(?mi)^author:\s*(.+?)\s*$", text)
-    if not match:
-        return None
-    value = match.group(1).strip().strip('"').strip("'")
-    return value or None
+    return extract_frontmatter_field(text, "author")
 
 
 def extract_frontmatter_block(text: str) -> tuple[str | None, str]:
@@ -862,6 +874,16 @@ def extract_frontmatter_block(text: str) -> tuple[str | None, str]:
     if not fenced_frontmatter:
         return None, text
     return fenced_frontmatter.group(1), text[fenced_match.end():]
+
+
+def extract_frontmatter_field(text: str | None, field: str) -> str | None:
+    if not text:
+        return None
+    match = re.search(rf"(?mi)^{re.escape(field)}:\s*(.+?)\s*$", text)
+    if not match:
+        return None
+    value = match.group(1).strip().strip('"').strip("'")
+    return value or None
 
 
 def normalize_synthesis_frontmatter(text: str) -> str:
@@ -929,6 +951,14 @@ def extract_answer_authors(text: str | None) -> set[str]:
         cleaned = value.strip().strip('"').strip("'")
         if cleaned:
             authors.add(cleaned)
+
+    for item in extract_answered_interview_items(text):
+        question = normalize_question_text(item["question"])
+        answer = item["answer"].strip().strip('"').strip("'")
+        if answer.lower() in {"yes", "no"}:
+            continue
+        if "author" in question and "name" in question:
+            authors.add(answer)
     return authors
 
 
@@ -936,11 +966,9 @@ def extract_answered_status(text: str | None) -> str | None:
     if not text:
         return None
 
-    direct_matches = re.findall(r"(?mi)^status\s*:\s*(.+?)\s*$", text)
-    for value in direct_matches:
-        cleaned = value.strip().strip('"').strip("'")
-        if cleaned:
-            return cleaned
+    direct_status = extract_frontmatter_field(text, "status")
+    if direct_status:
+        return direct_status
 
     status_yes_match = re.search(
         r"(?ms)\*\*(?:QN|Q\d+):\s*Is the `status` field set to `review`\? \(Yes/No\)\*\*\s*\n\*\*Answer:\*\*\s*Yes\b",
@@ -948,6 +976,36 @@ def extract_answered_status(text: str | None) -> str | None:
     )
     if status_yes_match:
         return "review"
+
+    for item in extract_answered_interview_items(text):
+        question = normalize_question_text(item["question"])
+        answer = item["answer"].strip().strip('"').strip("'")
+        if "status" not in question:
+            continue
+        if answer.lower() == "yes" and "review" in question:
+            return "review"
+        if answer.lower() not in {"yes", "no"}:
+            return answer
+    return None
+
+
+def extract_answered_project(text: str | None) -> str | None:
+    if not text:
+        return None
+
+    direct_project = extract_frontmatter_field(text, "project")
+    if direct_project and direct_project != NEEDS_COMPLETION:
+        return direct_project
+
+    for item in extract_answered_interview_items(text):
+        question = normalize_question_text(item["question"])
+        answer = item["answer"].strip().strip('"').strip("'")
+        if answer.lower() in {"yes", "no"}:
+            continue
+        if "project" in question and "name" in question:
+            return answer
+        if "`project` field" in item["question"]:
+            return answer
     return None
 
 
@@ -1136,8 +1194,13 @@ def sync_question_answers_into_draft(draft_text: str, interview_text: str | None
             updated_text = upsert_frontmatter_field(updated_text, "author", author_value)
             changes.append(f"author={author_value}")
 
-    current_status_match = re.search(r"(?mi)^status:\s*(.+?)\s*$", updated_text)
-    current_status = current_status_match.group(1).strip() if current_status_match else None
+    current_project = extract_frontmatter_field(updated_text, "project")
+    answered_project = extract_answered_project(interview_text)
+    if answered_project and current_project != answered_project:
+        updated_text = upsert_frontmatter_field(updated_text, "project", answered_project)
+        changes.append(f"project={answered_project}")
+
+    current_status = extract_frontmatter_field(updated_text, "status")
     answered_status = extract_answered_status(interview_text)
     if answered_status and current_status != answered_status:
         updated_text = upsert_frontmatter_field(updated_text, "status", answered_status)
@@ -1227,6 +1290,21 @@ def find_question_file(config: RunnerConfig, draft_path: Path) -> Path | None:
     for candidate in candidates:
         if candidate.exists():
             return candidate.resolve()
+
+    if not config.questions_dir.exists():
+        return None
+
+    stem = draft_path.stem
+    fallback_candidates: list[tuple[int, Path]] = []
+    for candidate in config.questions_dir.glob("*-questions.md"):
+        candidate_stem = candidate.stem.removesuffix("-questions")
+        if candidate_stem.startswith(stem) or stem.startswith(candidate_stem):
+            score = abs(len(candidate_stem) - len(stem))
+            fallback_candidates.append((score, candidate))
+
+    if fallback_candidates:
+        fallback_candidates.sort(key=lambda item: (item[0], str(item[1])))
+        return fallback_candidates[0][1].resolve()
     return None
 
 
@@ -1450,6 +1528,9 @@ def coding_agent_observation_paths(config: RunnerConfig, synthesis_path: Path) -
         config.website_dir / "server.mjs",
         config.website_dir / "build-pages.mjs",
     ]
+    llm_wiki_page = find_llm_wiki_page_for_synthesis(config, synthesis_path, read_file(synthesis_path) or "")
+    if llm_wiki_page is not None:
+        paths.append(llm_wiki_page)
     knowledge_root = config.website_dir / "knowledge"
     if knowledge_root.exists():
         for path in sorted(knowledge_root.rglob("index.html"))[:5]:
@@ -1492,6 +1573,37 @@ def slugify(value: str) -> str:
     return slug or "untitled"
 
 
+def second_top_heading(body: str) -> str:
+    headings = [line[2:].strip() for line in body.splitlines() if line.startswith("# ")]
+    return headings[1] if len(headings) > 1 else ""
+
+
+def normalize_source_title(value: str) -> str:
+    return re.sub(r"^Analysis:\s*", "", str(value or ""), flags=re.IGNORECASE).strip()
+
+
+def derive_wiki_page_title(frontmatter_title: str | None, body: str, fallback: str) -> str:
+    title = str(frontmatter_title or "").strip()
+    if re.match(r"^Source:\s+\d{4}-\d{2}-\d{2}-.+\.md$", title, flags=re.IGNORECASE):
+        next_heading = second_top_heading(body)
+        if next_heading:
+            return normalize_source_title(next_heading)
+    return normalize_source_title(title or first_heading(body, fallback))
+
+
+def derive_wiki_page_body(body: str) -> str:
+    lines = body.splitlines()
+    if lines and lines[0].startswith("# Source:"):
+        for index, line in enumerate(lines[1:], start=1):
+            if line.startswith("# "):
+                return "\n".join(lines[index:]).strip()
+    return body.strip()
+
+
+def extract_wiki_links(markdown: str) -> list[str]:
+    return sorted({match.strip() for match in re.findall(r"\[\[([^[\]]+)\]\]", str(markdown or "")) if match.strip()})
+
+
 def first_heading(body: str, fallback: str) -> str:
     match = re.search(r"(?m)^#\s+(.+?)\s*$", body)
     return match.group(1).strip() if match else fallback
@@ -1515,11 +1627,12 @@ def first_summary(body: str) -> str:
     return ""
 
 
-def sync_synthesis_file_to_db(config: RunnerConfig, synthesis_path: Path, content: str) -> str:
-    data, body = parse_synthesis_frontmatter(content)
-    title = str(data.get("name") or first_heading(body, synthesis_path.stem))
-    tags = data.get("tags") if isinstance(data.get("tags"), list) else []
-    source_path = format_repo_relative_or_absolute(synthesis_path)
+def sync_knowledge_item_to_db(item: dict[str, object]) -> str:
+    title = str(item.get("title") or "untitled")
+    slug = str(item.get("slug") or slugify(title))
+    tags = item.get("tags") if isinstance(item.get("tags"), list) else []
+    source_path = str(item.get("source_path") or "")
+    body = str(item.get("body") or "")
     updated_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
     with mysql.connector.connect(**mysql_connection_config()) as connection:
@@ -1528,7 +1641,7 @@ def sync_synthesis_file_to_db(config: RunnerConfig, synthesis_path: Path, conten
                 """
                 insert into knowledge_items
                   (slug, title, type, project, chip, status, tags_json, summary, body, source_path, updated_at)
-                values (%s, %s, %s, %s, %s, %s, cast(%s as json), %s, %s, %s, %s)
+                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 on duplicate key update
                   slug = values(slug),
                   title = values(title),
@@ -1539,24 +1652,160 @@ def sync_synthesis_file_to_db(config: RunnerConfig, synthesis_path: Path, conten
                   tags_json = values(tags_json),
                   summary = values(summary),
                   body = values(body),
+                  source_path = values(source_path),
                   updated_at = values(updated_at)
                 """,
                 (
-                    slugify(title),
+                    slug,
                     title,
-                    str(data.get("type") or "note"),
-                    str(data.get("project") or ""),
-                    str(data.get("chip") or ""),
-                    str(data.get("status") or "draft"),
+                    str(item.get("type") or "note"),
+                    str(item.get("project") or ""),
+                    str(item.get("chip") or ""),
+                    str(item.get("status") or "draft"),
                     json.dumps(tags),
-                    first_summary(body),
+                    str(item.get("summary") or first_summary(body)),
                     body,
                     source_path,
                     updated_at,
                 ),
             )
+            cursor.execute(
+                "update knowledge_items set source_path = %s where slug = %s",
+                (source_path, slug),
+            )
         connection.commit()
-    return slugify(title)
+    return slug
+
+
+def sync_synthesis_file_to_db(config: RunnerConfig, synthesis_path: Path, content: str) -> str:
+    data, body = parse_synthesis_frontmatter(content)
+    title = str(data.get("name") or first_heading(body, synthesis_path.stem))
+    return sync_knowledge_item_to_db(
+        {
+            "slug": slugify(title),
+            "title": title,
+            "type": str(data.get("type") or "note"),
+            "project": str(data.get("project") or ""),
+            "chip": str(data.get("chip") or ""),
+            "status": str(data.get("status") or "draft"),
+            "tags": data.get("tags") if isinstance(data.get("tags"), list) else [],
+            "summary": first_summary(body),
+            "body": body,
+            "source_path": format_repo_relative_or_absolute(synthesis_path),
+        }
+    )
+
+
+def llm_wiki_markdown_roots(config: RunnerConfig) -> list[Path]:
+    wiki_root = config.llm_wiki_project_root / "wiki"
+    return [wiki_root / "sources", wiki_root / "concepts", wiki_root / "entities", wiki_root]
+
+
+def resolve_llm_wiki_result_path(config: RunnerConfig, raw_path: str) -> Path | None:
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+    else:
+        resolved = (config.llm_wiki_project_root / raw_path).resolve()
+    if not is_relative_to(resolved, config.llm_wiki_project_root):
+        return None
+    return resolved if resolved.exists() and resolved.is_file() else None
+
+
+def find_llm_wiki_page_for_synthesis(config: RunnerConfig, synthesis_path: Path, synthesis_content: str) -> Path | None:
+    metadata, body = parse_synthesis_frontmatter(synthesis_content)
+    terms = [synthesis_path.stem]
+    for key in ("name", "project", "chip"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            terms.append(value.strip())
+
+    try:
+        matches, _ = search_llm_wiki(terms, limit=8)
+    except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError):
+        matches = []
+
+    for match in matches:
+        resolved = resolve_llm_wiki_result_path(config, match)
+        if resolved:
+            return resolved
+
+    for root in llm_wiki_markdown_roots(config):
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob(synthesis_path.name)):
+            if path.is_file():
+                return path
+
+    title = str(metadata.get("name") or first_heading(body, synthesis_path.stem))
+    title_slug = slugify(title)
+    for root in llm_wiki_markdown_roots(config):
+        if not root.exists():
+            continue
+        for path in root.rglob("*.md"):
+            if slugify(path.stem) == title_slug:
+                return path
+    return None
+
+
+def load_llm_wiki_page(absolute_path: Path) -> dict[str, object]:
+    content = read_file(absolute_path)
+    if content is None:
+        raise FileNotFoundError(f"llm_wiki page not found: {absolute_path}")
+    data, body = parse_synthesis_frontmatter(content)
+    normalized_body = derive_wiki_page_body(body)
+    title = derive_wiki_page_title(
+        str(data.get("title") or data.get("name") or ""),
+        body,
+        absolute_path.stem,
+    )
+    return {
+        "slug": slugify(title),
+        "title": title,
+        "type": str(data.get("type") or "note"),
+        "project": str(data.get("project") or ""),
+        "chip": str(data.get("chip") or ""),
+        "status": str(data.get("status") or "review"),
+        "tags": data.get("tags") if isinstance(data.get("tags"), list) else [],
+        "summary": str(data.get("summary") or first_summary(normalized_body)),
+        "body": normalized_body,
+        "source_path": format_repo_relative_or_absolute(absolute_path),
+        "links": extract_wiki_links(normalized_body),
+    }
+
+
+def find_llm_wiki_page_by_link_target(config: RunnerConfig, link_target: str) -> Path | None:
+    target_slug = slugify(link_target)
+    for root in llm_wiki_markdown_roots(config):
+        if not root.exists():
+            continue
+        for path in root.rglob("*.md"):
+            if slugify(path.stem) == target_slug:
+                return path
+            content = read_file(path)
+            if content is None:
+                continue
+            data, body = parse_synthesis_frontmatter(content)
+            title = derive_wiki_page_title(str(data.get("title") or data.get("name") or ""), body, path.stem)
+            if slugify(title) == target_slug:
+                return path
+    return None
+
+
+def publish_llm_wiki_page_set(config: RunnerConfig, synthesis_path: Path, synthesis_content: str) -> str | None:
+    primary_path = find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
+    if primary_path is None:
+        return None
+
+    primary_page = load_llm_wiki_page(primary_path)
+    primary_slug = sync_knowledge_item_to_db(primary_page)
+    for link_target in primary_page.get("links", []):
+        linked_path = find_llm_wiki_page_by_link_target(config, str(link_target))
+        if linked_path is None:
+            continue
+        linked_page = load_llm_wiki_page(linked_path)
+        sync_knowledge_item_to_db(linked_page)
+    return primary_slug
 
 
 def build_knowledge_pages(config: RunnerConfig) -> bool:
@@ -1588,7 +1837,7 @@ def fallback_publish_synthesis_to_website(config: RunnerConfig, synthesis_path: 
     if clean_content != synthesis_content and write_output:
         save_text(synthesis_path, clean_content)
 
-    slug = sync_synthesis_file_to_db(config, synthesis_path, clean_content)
+    slug = publish_llm_wiki_page_set(config, synthesis_path, clean_content) or sync_synthesis_file_to_db(config, synthesis_path, clean_content)
     if write_output and not build_knowledge_pages(config):
         return None
 
@@ -1701,7 +1950,7 @@ def run_doc_agent(
     print(f"Doc_Agent: Processing... (Date: {today})")
 
     draft_output = client.generate(
-        model="deepseek-chat",
+        model="deepseek-v4-pro",
         system_prompt=system_prompt,
         user_message=(
             "Please process the following raw note according to your workflow "
@@ -1760,7 +2009,7 @@ def run_pr_agent(
 
     print("PR_Agent: Auditing...")
     review_output = client.generate(
-        model="deepseek-chat",
+        model=pr_agent_model(config),
         system_prompt=build_pr_system_prompt(config),
         user_message=user_message,
         temperature=0.0,
@@ -1806,14 +2055,10 @@ def run_pr_agent(
             save_text(new_q_path, question_file)
             action = "Overwrote" if existed else "Created"
             print(f"-> {action} question file at: {new_q_path}")
-        elif revised_draft_applied and not unresolved_placeholder_lines(draft_content):
-            final_path = config.synthesis_dir / draft_path.name
-            save_text(final_path, remove_interview_evidence_section(draft_content))
-            print(f"-> CLARIFY had no new questions; saved integrated draft to: {final_path}")
         else:
             print("WARNING: Verdict requires author follow-up but returned no question blocks; skipped question file update.")
 
-    if "**Verdict:** PASS" in review_output:
+    if extract_pr_verdict(review_output) == "PASS":
         print("PASS. PR Agent has finalized the draft.")
         if write_output:
             finalized_draft = extract_finalized_draft(review_output)
@@ -1922,7 +2167,7 @@ def run_coding_agent(
         )
 
         agent_output = client.generate(
-            model="deepseek-chat",
+            model="deepseek-v4-pro",
             system_prompt=system_prompt,
             user_message=user_message,
             temperature=0.1,

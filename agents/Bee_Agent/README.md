@@ -65,6 +65,12 @@ workspace/wiki/
 `-- synthesis/
     `-- YYYY-MM-DD-<slug>.md
 
+workspace/llm_wiki/projects/hive-web/
+`-- wiki/
+    |-- sources/
+    |-- concepts/
+    `-- entities/
+
 apps/website/
 |-- index.html
 |-- styles.css
@@ -81,13 +87,14 @@ MySQL knowledge_items
 For HIVE_WEB, the default publishing flow is:
 
 ```text
-Hive_Agent handoff payload
+Hive_Agent accepted synthesis note
+    -> llm_wiki published page
     -> MySQL knowledge_items
       -> apps/website/knowledge/<slug>/index.html
 ```
 
-The source of truth for website publishing is the structured payload emitted by `Hive_Agent`.
-Bee_Agent should publish only the received payload into `MySQL knowledge_items`, then build generated pages from the database.
+The source of truth for website publishing is the page already ingested under `workspace/llm_wiki/projects/hive-web/wiki/` when one exists.
+Bee_Agent should prefer that `llm_wiki` page over the raw handoff body, preserve its live `[[wikilinks]]`, publish any linked pages that are already present in `llm_wiki` but still missing from `knowledge_items`, then build generated pages from the database.
 
 CodingAgent is expected to run as a closed-loop publishing worker.
 The host should not stop after the first emitted file write.

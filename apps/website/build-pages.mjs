@@ -1,8 +1,8 @@
 import "dotenv/config";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { query } from "../../shared/mysql.mjs";
+import { closePool, query } from "../../shared/mysql.mjs";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const ROOT = resolve(__dirname, "..", "..");
@@ -17,19 +17,66 @@ function escapeHtml(value = "") {
     .replaceAll("'", "&#039;");
 }
 
-function inlineMarkdown(value = "") {
-  return escapeHtml(value)
+function normalizeText(value = "") {
+  return String(value)
+    .replaceAll("Ã¢â‚¬â€", "-")
+    .replaceAll("Ã¢â‚¬â€œ", "-")
+    .replaceAll("Ã¢â‚¬Ëœ", "'")
+    .replaceAll("Ã¢â‚¬â„¢", "'")
+    .replaceAll("Ã¢â‚¬Å“", '"')
+    .replaceAll("Ã¢â‚¬Â", '"')
+    .replaceAll("â€”", "—")
+    .replaceAll("â€“", "–")
+    .replaceAll("â€˜", "'")
+    .replaceAll("â€™", "'")
+    .replaceAll("â€œ", '"')
+    .replaceAll("â€", '"')
+    .replaceAll("Âµ", "µ");
+}
+
+function slugify(value) {
+  return String(value).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "untitled";
+}
+
+function resolveWikiLinkTarget(label, linkIndex) {
+  const normalized = String(label || "").trim();
+  return linkIndex.get(normalized.toLowerCase()) || linkIndex.get(slugify(normalized)) || null;
+}
+
+function inlineMarkdown(value = "", linkIndex = new Map()) {
+  return escapeHtml(normalizeText(value))
+    .replace(/\[\[([^\]]+)\]\]/g, (_, label) => {
+      const targetSlug = resolveWikiLinkTarget(label, linkIndex);
+      return targetSlug
+        ? `<a class="wikilink" href="/knowledge/${encodeURIComponent(targetSlug)}/">${escapeHtml(label)}</a>`
+        : `<span class="wikilink">${escapeHtml(label)}</span>`;
+    })
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
 }
 
-function markdownToHtml(markdown = "") {
-  const lines = markdown.split(/\r?\n/);
+function isTableLine(line = "") {
+  const clean = line.trim();
+  return clean.startsWith("|") && clean.endsWith("|");
+}
+
+function isTableSeparator(line = "") {
+  const clean = line.trim();
+  return /^\|(?:\s*:?-{3,}:?\s*\|)+$/.test(clean);
+}
+
+function parseTableCells(line = "") {
+  return line.trim().slice(1, -1).split("|").map((cell) => cell.trim());
+}
+
+function markdownToHtml(markdown = "", linkIndex = new Map()) {
+  const lines = normalizeText(markdown).split(/\r?\n/);
   const html = [];
   let inCode = false;
   let inList = false;
   let inOrderedList = false;
   let inQuote = false;
+  let inTable = false;
 
   const closeLists = () => {
     if (inList) {
@@ -49,10 +96,19 @@ function markdownToHtml(markdown = "") {
     }
   };
 
-  for (const line of lines) {
+  const closeTable = () => {
+    if (inTable) {
+      html.push("</tbody></table>");
+      inTable = false;
+    }
+  };
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
     if (line.trim().startsWith("```")) {
       closeLists();
       closeQuote();
+      closeTable();
       html.push(inCode ? "</code></pre>" : "<pre><code>");
       inCode = !inCode;
       continue;
@@ -64,6 +120,28 @@ function markdownToHtml(markdown = "") {
     if (!line.trim()) {
       closeLists();
       closeQuote();
+      closeTable();
+      continue;
+    }
+
+    if (isTableLine(line) && isTableSeparator(lines[index + 1] || "")) {
+      closeLists();
+      closeQuote();
+      closeTable();
+      const headers = parseTableCells(line);
+      html.push("<table><thead><tr>");
+      for (const header of headers) html.push(`<th>${inlineMarkdown(header, linkIndex)}</th>`);
+      html.push("</tr></thead><tbody>");
+      inTable = true;
+      index += 1;
+      continue;
+    }
+
+    if (inTable && isTableLine(line)) {
+      const cells = parseTableCells(line);
+      html.push("<tr>");
+      for (const cell of cells) html.push(`<td>${inlineMarkdown(cell, linkIndex)}</td>`);
+      html.push("</tr>");
       continue;
     }
 
@@ -71,14 +149,16 @@ function markdownToHtml(markdown = "") {
     if (heading) {
       closeLists();
       closeQuote();
+      closeTable();
       const level = heading[1].length;
-      html.push(`<h${level}>${inlineMarkdown(heading[2])}</h${level}>`);
+      html.push(`<h${level}>${inlineMarkdown(heading[2], linkIndex)}</h${level}>`);
       continue;
     }
 
     const listItem = line.match(/^\s*[-*]\s+(.*)$/);
     if (listItem) {
       closeQuote();
+      closeTable();
       if (inOrderedList) {
         html.push("</ol>");
         inOrderedList = false;
@@ -87,13 +167,14 @@ function markdownToHtml(markdown = "") {
         html.push("<ul>");
         inList = true;
       }
-      html.push(`<li>${inlineMarkdown(listItem[1])}</li>`);
+      html.push(`<li>${inlineMarkdown(listItem[1], linkIndex)}</li>`);
       continue;
     }
 
     const orderedItem = line.match(/^\s*\d+\.\s+(.*)$/);
     if (orderedItem) {
       closeQuote();
+      closeTable();
       if (inList) {
         html.push("</ul>");
         inList = false;
@@ -102,34 +183,33 @@ function markdownToHtml(markdown = "") {
         html.push("<ol>");
         inOrderedList = true;
       }
-      html.push(`<li>${inlineMarkdown(orderedItem[1])}</li>`);
+      html.push(`<li>${inlineMarkdown(orderedItem[1], linkIndex)}</li>`);
       continue;
     }
 
     const quote = line.match(/^>\s?(.*)$/);
     if (quote) {
       closeLists();
+      closeTable();
       if (!inQuote) {
         html.push("<blockquote>");
         inQuote = true;
       }
-      html.push(`<p>${inlineMarkdown(quote[1])}</p>`);
+      html.push(`<p>${inlineMarkdown(quote[1], linkIndex)}</p>`);
       continue;
     }
 
     closeLists();
     closeQuote();
-    html.push(`<p>${inlineMarkdown(line)}</p>`);
+    closeTable();
+    html.push(`<p>${inlineMarkdown(line, linkIndex)}</p>`);
   }
 
   closeLists();
   closeQuote();
+  closeTable();
   if (inCode) html.push("</code></pre>");
   return html.join("");
-}
-
-function slugify(value) {
-  return String(value).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "untitled";
 }
 
 function htmlId(value) {
@@ -137,7 +217,7 @@ function htmlId(value) {
 }
 
 function collectHeadings(markdown = "") {
-  return markdown
+  return normalizeText(markdown)
     .split(/\r?\n/)
     .map((line) => line.match(/^(#{2,3})\s+(.*)$/))
     .filter(Boolean)
@@ -148,25 +228,107 @@ function collectHeadings(markdown = "") {
     }));
 }
 
-function markdownToArticleHtml(markdown = "") {
-  let html = markdownToHtml(markdown);
-  for (const heading of collectHeadings(markdown)) {
-    const plain = inlineMarkdown(heading.title);
+function markdownToArticleHtml(markdown = "", linkIndex = new Map()) {
+  const normalized = normalizeText(markdown);
+  let html = markdownToHtml(normalized, linkIndex);
+  for (const heading of collectHeadings(normalized)) {
+    const plain = inlineMarkdown(heading.title, linkIndex);
     html = html.replace(`<h${heading.level}>${plain}</h${heading.level}>`, `<h${heading.level} id="${heading.id}">${plain}</h${heading.level}>`);
   }
   return html;
+}
+
+function firstHeading(markdown = "") {
+  return normalizeText(markdown)
+    .split(/\r?\n/)
+    .find((line) => line.startsWith("# "))
+    ?.slice(2)
+    .trim() || "";
+}
+
+function secondHeading(markdown = "") {
+  const headings = normalizeText(markdown)
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("# "))
+    .map((line) => line.slice(2).trim());
+  return headings[1] || "";
+}
+
+function stripSourceWrapper(markdown = "") {
+  const lines = normalizeText(markdown).split(/\r?\n/);
+  if (lines[0]?.startsWith("# Source:")) {
+    const nextTopHeadingIndex = lines.findIndex((line, index) => index > 0 && line.startsWith("# "));
+    if (nextTopHeadingIndex > 0) {
+      const sliced = lines.slice(nextTopHeadingIndex);
+      if (sliced[0]?.startsWith("# Analysis:")) {
+        sliced[0] = `# ${sliced[0].slice("# Analysis:".length).trim()}`;
+      }
+      return sliced.join("\n").trim();
+    }
+  }
+  return normalizeText(markdown).trim();
+}
+
+function deriveDisplayTitle(item) {
+  const genericSourceTitle = /^Source:\s+\d{4}-\d{2}-\d{2}-.+\.md$/i.test(String(item.title || "").trim());
+  if (genericSourceTitle) {
+    return secondHeading(item.body || "").replace(/^Analysis:\s*/i, "") || firstHeading(item.body || "") || item.title;
+  }
+  return normalizeText(String(item.title || "").replace(/^Analysis:\s*/i, "").trim());
+}
+
+function deriveDisplaySummary(item) {
+  const source = normalizeText(String(item.summary || "").trim());
+  if (source && !/^\|.*\|\s*$/.test(source)) return source;
+  let inCode = false;
+  for (const line of stripSourceWrapper(item.body || "").split(/\r?\n/)) {
+    const clean = line.trim();
+    if (clean.startsWith("```")) {
+      inCode = !inCode;
+      continue;
+    }
+    if (!clean || inCode || clean.startsWith("#") || clean.startsWith("-") || /^\d+\.\s+/.test(clean)) continue;
+    if (/^\|.*\|\s*$/.test(clean) || /^\|?[\s:-]+\|[\s|:-]*$/.test(clean)) continue;
+    return clean.replace(/[*`]/g, "").slice(0, 240);
+  }
+  return deriveDisplayTitle(item);
+}
+
+function buildLinkIndex(items) {
+  const index = new Map();
+  for (const item of items) {
+    const slug = String(item.slug || "").trim();
+    const title = String(item.title || "").trim();
+    const displayTitle = deriveDisplayTitle(item);
+    const sourceStem = item.source_path ? basename(String(item.source_path), ".md") : "";
+    if (!slug) continue;
+    index.set(slug, slug);
+    if (title) {
+      index.set(title.toLowerCase(), slug);
+      index.set(slugify(title), slug);
+    }
+    if (displayTitle) {
+      index.set(displayTitle.toLowerCase(), slug);
+      index.set(slugify(displayTitle), slug);
+    }
+    if (sourceStem) {
+      index.set(sourceStem.toLowerCase(), slug);
+      index.set(slugify(sourceStem), slug);
+    }
+  }
+  return index;
 }
 
 function knowledgeNav(items, currentSlug) {
   return items.map((entry, index) => {
     const active = entry.slug === currentSlug ? ' class="is-active"' : "";
     const number = String(index + 1).padStart(2, "0");
-    return `<li><a href="/knowledge/${encodeURIComponent(entry.slug)}/"${active}>${number} | ${escapeHtml(entry.title)}</a></li>`;
+    return `<li><a href="/knowledge/${encodeURIComponent(entry.slug)}/"${active}>${number} | ${escapeHtml(deriveDisplayTitle(entry))}</a></li>`;
   }).join("");
 }
 
 function tocHtml(item) {
-  const headings = collectHeadings(item.body || "");
+  const headings = collectHeadings(stripSourceWrapper(item.body || ""));
   if (!headings.length) return '<span class="toc__empty">No headings</span>';
   return headings.map((heading) => {
     const indent = heading.level === 3 ? " toc__link--child" : "";
@@ -188,16 +350,20 @@ function parseTags(tagsValue) {
 }
 
 function renderPage(item, items) {
+  const linkIndex = buildLinkIndex(items);
+  const displayTitle = deriveDisplayTitle(item);
+  const displaySummary = deriveDisplaySummary(item);
+  const displayBody = stripSourceWrapper(item.body || "");
   const tags = parseTags(item.tags_json).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("");
   const currentIndex = Math.max(0, items.findIndex((entry) => entry.slug === item.slug));
-  const wordCount = String((item.body || "").trim().split(/\s+/).filter(Boolean).length);
+  const wordCount = String(displayBody.trim().split(/\s+/).filter(Boolean).length);
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${escapeHtml(item.title)} | HIVE_WEB</title>
-  <meta name="description" content="${escapeHtml(item.summary || item.title)}">
+  <title>${escapeHtml(displayTitle)} | HIVE_WEB</title>
+  <meta name="description" content="${escapeHtml(displaySummary)}">
   <meta name="theme-color" content="#bb4f35">
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -244,8 +410,8 @@ function renderPage(item, items) {
           <span class="sep">></span>
           <span>${String(currentIndex + 1).padStart(2, "0")}</span>
         </nav>
-        <h1 class="wiki__title">${escapeHtml(item.title)}</h1>
-        <p class="wiki__subtitle">${escapeHtml(item.summary || "")}</p>
+        <h1 class="wiki__title">${escapeHtml(displayTitle)}</h1>
+        <p class="wiki__subtitle">${escapeHtml(displaySummary)}</p>
         <div class="wiki__meta">
           <span><strong>${escapeHtml(item.type || "note")}</strong> | ${escapeHtml(item.status || "draft")}</span>
           <span><strong>${wordCount}</strong> words</span>
@@ -260,12 +426,12 @@ function renderPage(item, items) {
 
       <aside class="exec-summary">
         <div class="exec-summary__label">Synthesis summary</div>
-        <p>${escapeHtml(item.summary || "No summary is stored for this record yet.")}</p>
+        <p>${escapeHtml(displaySummary || "No summary is stored for this record yet.")}</p>
         <div class="tags">${tags}</div>
       </aside>
 
       <article class="prose">
-        ${markdownToArticleHtml(item.body || "")}
+        ${markdownToArticleHtml(displayBody, linkIndex)}
       </article>
     </main>
 
@@ -302,18 +468,22 @@ function renderPage(item, items) {
 </html>`;
 }
 
-const rows = await query("select * from knowledge_items order by id");
-const knowledgeDir = resolve(WEB_ROOT, "knowledge");
-mkdirSync(knowledgeDir, { recursive: true });
+try {
+  const rows = await query("select * from knowledge_items order by id");
+  const knowledgeDir = resolve(WEB_ROOT, "knowledge");
+  mkdirSync(knowledgeDir, { recursive: true });
 
-for (const item of rows) {
-  const legacyFile = resolve(knowledgeDir, item.slug);
-  try {
-    rmSync(legacyFile, { force: true });
-  } catch {}
-  const pageDir = resolve(knowledgeDir, item.slug);
-  mkdirSync(pageDir, { recursive: true });
-  writeFileSync(resolve(pageDir, "index.html"), renderPage(item, rows), "utf8");
+  for (const item of rows) {
+    const legacyFile = resolve(knowledgeDir, item.slug);
+    try {
+      rmSync(legacyFile, { force: true });
+    } catch {}
+    const pageDir = resolve(knowledgeDir, item.slug);
+    mkdirSync(pageDir, { recursive: true });
+    writeFileSync(resolve(pageDir, "index.html"), renderPage(item, rows), "utf8");
+  }
+
+  console.log(`Built ${rows.length} knowledge pages in apps/website/knowledge`);
+} finally {
+  await closePool();
 }
-
-console.log(`Built ${rows.length} knowledge pages in apps/website/knowledge`);

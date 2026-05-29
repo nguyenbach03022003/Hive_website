@@ -205,7 +205,7 @@ def create_coding_graph(client: BaseClient, config: RunnerConfig):
 
     def call_model(state: GraphState) -> dict[str, object]:
         output = client.generate(
-            model="deepseek-chat",
+            model="deepseek-v4-pro",
             system_prompt=state["system_prompt"],
             user_message=state["user_message"],
             temperature=0.1,

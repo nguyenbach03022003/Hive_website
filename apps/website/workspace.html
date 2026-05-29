@@ -181,6 +181,20 @@
               </div>
               <div class="workflow-log" id="event-log"></div>
             </article>
+
+            <article class="workflow-pane">
+              <div class="workflow-pane-head">
+                <div>
+                  <p class="card-kicker workflow-pane-label workflow-pane-label-info">Agent trace</p>
+                  <strong id="trace-label">No trace yet</strong>
+                </div>
+              </div>
+              <div class="workflow-empty-state" id="trace-empty">
+                <strong>No trace yet</strong>
+                <span>Prompt and response payloads will appear here after an agent run from the website.</span>
+              </div>
+              <textarea id="trace-content" class="workflow-pane-body workflow-readonly" rows="24" readonly></textarea>
+            </article>
           </section>
         </div>
       </article>

@@ -77,3 +77,47 @@ Optional sample-response mode:
 ```powershell
 py runner.py doc workspace/raw/example.md --mode fixture --response-file samples/doc_response.md
 ```
+
+## Trace Helper
+
+Use the helper below when you need to inspect exactly what was sent to the model and what came back.
+
+Doc:
+
+```powershell
+py trace_agent.py doc workspace/raw/example.md
+```
+
+PR:
+
+```powershell
+py trace_agent.py pr workspace/wiki/private/_draft/example.md
+```
+
+Bee LangGraph:
+
+```powershell
+py trace_agent.py code workspace/wiki/synthesis/example.md --engine langgraph --max-turns 3
+```
+
+Trace files are written to `workspace/report/agent_traces/` by default:
+
+- `*_manifest.json`
+- `*_request.json`
+- `*_response.json`
+
+Live watcher for website-triggered runs:
+
+```powershell
+py trace_agent.py --watch
+```
+
+Then keep the watcher terminal open and use the website normally. New prompts and responses will be printed as they are traced.
+
+Desktop GUI for watcher mode:
+
+```powershell
+py trace_agent.py --watch --gui
+```
+
+The GUI includes run filtering, auto-refresh, call selection, and separate panes for manifest, request, response, and a compact preview.

@@ -18,15 +18,15 @@ const fallbackItems = [
   },
   {
     id: 2,
-    title: "STM32F4 Feature Rollout, Diagnostics and OTA-Safe Update",
-    slug: "stm32f4-feature-rollout-diagnostics-and-ota-safe-update",
-    type: "concept",
-    project: "stm32f4-rollout-test",
-    chip: "STM32F429ZI",
+    title: "STM32F4 Feature Rollout — Runtime Diagnostics and OTA-Safe Update",
+    slug: "stm32f4-feature-rollout-runtime-diagnostics-and-ota-safe-update",
+    type: "adr",
+    project: "QTRM64",
+    chip: "STM32F4 (STM32F407 / STM32F429)",
     status: "review",
-    tags: ["concept", "stm32f4", "bootloader", "ota", "diagnostics", "rollback"],
-    source_path: "workspace/wiki/synthesis/2026-05-22-stm32f4-feature-rollout.md",
-    summary: "Diagnostics, boot status, firmware integrity checks, and rollback need atomic metadata handling.",
+    tags: ["adr", "stm32f4", "ota", "diagnostics", "rollback"],
+    source_path: "workspace/wiki/synthesis/2026-05-28-stm32f4-feature-rollout.md",
+    summary: "Runtime diagnostics and OTA rollback metadata need atomic writes to avoid bootloader/application mismatch failures.",
     body: "Run the local server to read this note from MySQL knowledge_items. The static fallback keeps the interface usable when opened directly.",
   },
 ];
@@ -233,8 +233,34 @@ function setupSearch() {
   const modal = document.querySelector("[data-search-modal]");
   const input = document.querySelector("#search-input");
   const results = document.querySelector("#search-results");
+  const askButton = document.querySelector("#ask-agent-button");
+  const agentPanel = document.querySelector("#search-agent-panel");
+  const agentStatus = document.querySelector("#search-agent-status");
+  const agentAnswer = document.querySelector("#search-agent-answer");
+  const agentSources = document.querySelector("#search-agent-sources");
   const openButtons = document.querySelectorAll("[data-open-search]");
-  if (!modal || !input || !results) return;
+  if (!modal || !input || !results || !askButton || !agentPanel || !agentStatus || !agentAnswer || !agentSources) return;
+
+  const clearAgentPanel = () => {
+    agentPanel.hidden = true;
+    agentStatus.textContent = "Idle";
+    agentAnswer.innerHTML = "";
+    agentSources.innerHTML = "";
+  };
+
+  const renderAgentResponse = (payload) => {
+    agentPanel.hidden = false;
+    agentStatus.textContent = `${payload.model || "agent"} | ${payload.retrieval_mode || "search"}`;
+    agentAnswer.innerHTML = escapeHtml(payload.answer || "").replace(/\n/g, "<br>");
+    const sources = Array.isArray(payload.sources) ? payload.sources : [];
+    agentSources.innerHTML = sources.map((source, index) => `
+      <a class="search-agent-source" href="/knowledge/${encodeURIComponent(source.slug || "")}/">
+        <strong>[Source ${index + 1}] ${escapeHtml(source.title || source.slug || "Untitled")}</strong>
+        <span>${escapeHtml(source.project || source.type || "")}</span>
+        <span>${escapeHtml(source.source_path || "")}</span>
+      </a>
+    `).join("");
+  };
 
   const render = () => {
     const query = input.value.trim().toLowerCase();
@@ -250,6 +276,7 @@ function setupSearch() {
   const open = () => {
     modal.hidden = false;
     input.value = "";
+    clearAgentPanel();
     render();
     requestAnimationFrame(() => input.focus());
   };
@@ -258,8 +285,33 @@ function setupSearch() {
     modal.hidden = true;
   };
 
+  const askAgent = async () => {
+    const question = input.value.trim();
+    if (!question) return;
+    askButton.disabled = true;
+    agentPanel.hidden = false;
+    agentStatus.textContent = "Searching llm_wiki...";
+    agentAnswer.innerHTML = "";
+    agentSources.innerHTML = "";
+    try {
+      const payload = await api("/knowledge/ask", {
+        method: "POST",
+        body: JSON.stringify({ question }),
+      });
+      renderAgentResponse(payload);
+    } catch (error) {
+      agentPanel.hidden = false;
+      agentStatus.textContent = "Failed";
+      agentAnswer.textContent = error.message;
+      agentSources.innerHTML = "";
+    } finally {
+      askButton.disabled = false;
+    }
+  };
+
   openButtons.forEach((button) => button.addEventListener("click", open));
   input.addEventListener("input", render);
+  askButton.addEventListener("click", askAgent);
   modal.addEventListener("click", (event) => {
     if (event.target === modal) close();
   });
@@ -267,6 +319,10 @@ function setupSearch() {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
       open();
+    }
+    if (modal.hidden === false && event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      askAgent();
     }
     if (event.key === "Escape") close();
   });

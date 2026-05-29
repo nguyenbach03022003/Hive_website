@@ -14,6 +14,7 @@ Before writing, inspect the existing project style in this order:
 4. `apps/website/server.mjs` and `apps/website/build-pages.mjs` for import, parsing, routing, and page generation
 5. an existing generated page under `apps/website/knowledge/*/index.html` only as output reference
 6. the requested input plus at least one nearby file in `workspace/wiki/synthesis/`
+7. at least one nearby page in `workspace/llm_wiki/projects/hive-web/wiki/` when the task affects website publishing
 
 Repository style wins over generic harness guidance.
 
@@ -41,6 +42,8 @@ Rules:
 - use the first `# ` heading as title fallback when `name` is missing
 - use the first substantial body line or blockquote as summary fallback
 - preserve markdown body meaning and technical claims
+- when a corresponding `llm_wiki` page exists, prefer its normalized body/title/summary as the publish input instead of the raw synthesis body
+- preserve existing `[[wikilinks]]` so the website renderer can map them to live knowledge URLs
 
 If a fact is missing, mark it explicitly instead of inventing it.
 

@@ -78,7 +78,7 @@ function start(name, command, args, options = {}) {
 
 const nodeCmd = process.execPath;
 const workflow = start("workflow", nodeCmd, [resolve(ROOT, "apps", "workflow", "server.mjs")], {
-  env: { PORT: WORKFLOW_PORT, LLM_WIKI_API_TOKEN: process.env.LLM_WIKI_API_TOKEN || "hiveweb-local-token" },
+  env: { PORT: WORKFLOW_PORT, LLM_WIKI_API_TOKEN: process.env.LLM_WIKI_API_TOKEN || "mindhive-local-token" },
 });
 const website = start("website", nodeCmd, [resolve(ROOT, "apps", "website", "server.mjs")], {
   env: { PORT: WEB_PORT, WORKFLOW_SERVER_BASE: `http://127.0.0.1:${WORKFLOW_PORT}` },

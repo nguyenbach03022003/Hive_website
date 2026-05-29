@@ -38,10 +38,11 @@ CodingAgent has completed its task only when all conditions below are true:
 1. The request target and destination were identified from the repo or explicit user instruction.
 2. Relevant existing source files were read before any file writes were emitted.
 3. The emitted writes follow the repository's current structure, style, and content model.
-4. If the task is synthesis publishing, the canonical source lives in `workspace/wiki/synthesis/` and the existing `workspace/wiki/synthesis -> MySQL knowledge_items -> apps/website/knowledge` flow is preserved unless a narrow fix is required.
+4. If the task is synthesis publishing, the accepted note in `workspace/wiki/synthesis/` is the handoff input, but the canonical website publish source is the corresponding page under `workspace/llm_wiki/projects/hive-web/wiki/` when that page exists.
 5. Frontmatter and metadata required by the current pipeline are preserved or normalized without inventing facts.
-6. No unrelated files are rewritten, deleted, or replaced.
-7. Verification was performed by re-reading changed files and, when the environment allows, running the narrowest relevant test or build step.
+6. Existing `[[wikilinks]]` should remain publishable as live website links, and linked `llm_wiki` pages that already exist should be published alongside the primary page when they are missing from the website dataset.
+7. No unrelated files are rewritten, deleted, or replaced.
+8. Verification was performed by re-reading changed files and, when the environment allows, running the narrowest relevant test or build step.
 
 If any of the above is false, the destination has not been reached.
 
