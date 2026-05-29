@@ -365,6 +365,89 @@ kbd {
   margin-top: 22px;
 }
 
+.tree-shell {
+  display: grid;
+  gap: 16px;
+  margin-top: 22px;
+}
+
+.tree-root {
+  display: flex;
+  justify-content: center;
+}
+
+.tree-branch {
+  display: grid;
+  gap: 12px;
+  position: relative;
+}
+
+.tree-branch::before {
+  content: "";
+  position: absolute;
+  top: -10px;
+  left: 50%;
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.18);
+  transform: translateX(-50%);
+}
+
+.tree-group {
+  position: relative;
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.tree-group::before {
+  content: "";
+  position: absolute;
+  top: -10px;
+  left: 24px;
+  width: 1px;
+  height: 10px;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.tree-children {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.tree-node {
+  display: block;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  padding: 10px 12px;
+  line-height: 1.35;
+}
+
+.tree-node-root {
+  min-width: 160px;
+  background: rgba(90, 208, 194, 0.12);
+  color: #d7fff9;
+  font-weight: 800;
+  text-align: center;
+}
+
+.tree-node-branch {
+  width: fit-content;
+  background: rgba(255, 255, 255, 0.08);
+  color: #f7f2e8;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.tree-node-leaf {
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(247, 242, 232, 0.84);
+  font-size: 13px;
+}
+
 .pipeline-step {
   display: grid;
   grid-template-columns: 46px 1fr;
@@ -549,6 +632,13 @@ textarea:focus {
   gap: 12px;
 }
 
+.pagination,
+.pagination__controls,
+.board-footer {
+  display: flex;
+  align-items: center;
+}
+
 .knowledge-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
@@ -640,7 +730,7 @@ textarea:focus {
 }
 
 .board-column {
-  min-height: 240px;
+  min-height: 0;
   box-shadow: none;
 }
 
@@ -654,7 +744,8 @@ textarea:focus {
 
 .board-items {
   display: grid;
-  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
   margin-top: 14px;
 }
 
@@ -662,7 +753,7 @@ textarea:focus {
   display: block;
   width: 100%;
   border-radius: 18px;
-  padding: 12px;
+  padding: 10px 12px;
   background: var(--bg-soft);
   color: inherit;
   text-align: left;
@@ -673,10 +764,72 @@ textarea:focus {
   display: block;
 }
 
+.board-item strong {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
 .board-item span {
-  margin-top: 5px;
+  margin-top: 4px;
   color: var(--text-soft);
+  font-size: 12px;
+}
+
+.board-footer {
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+}
+
+.board-link {
+  color: var(--accent);
   font-size: 13px;
+  font-weight: 800;
+}
+
+.pagination {
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  box-shadow: none;
+}
+
+.pagination__meta {
+  color: var(--text-soft);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.pagination__controls {
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.page-chip {
+  min-width: 40px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 10px 12px;
+  background: var(--bg-elev);
+  color: var(--text-soft);
+  cursor: pointer;
+  font-weight: 800;
+}
+
+.page-chip.is-active {
+  border-color: color-mix(in srgb, var(--accent) 72%, black 8%);
+  background: var(--accent);
+  color: white;
+}
+
+.button[disabled],
+.page-chip[disabled] {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .activity-list {
@@ -2060,6 +2213,14 @@ textarea:focus {
     grid-template-columns: 1fr;
   }
 
+  .tree-children {
+    grid-template-columns: 1fr;
+  }
+
+  .board-items {
+    grid-template-columns: 1fr;
+  }
+
   .section-title {
     display: block;
   }
@@ -2122,7 +2283,10 @@ textarea:focus {
   .actions,
   .auth-alt,
   .auth-row,
-  .filter-actions {
+  .filter-actions,
+  .pagination,
+  .pagination__controls,
+  .board-footer {
     flex-direction: column;
     align-items: stretch;
   }

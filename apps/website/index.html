@@ -57,36 +57,44 @@
           <div class="console-head">
             <div>
               <p class="card-kicker">Reference Scope</p>
-              <h2>How engineers use it</h2>
+              <h2>Knowledge Tree</h2>
             </div>
             <span class="status-pill status-pill-live">Indexed</span>
           </div>
-          <div class="pipeline-list">
-            <div class="pipeline-step">
-              <span class="pipeline-index">01</span>
-              <div>
-                <strong>Search by problem</strong>
-                <p>Look up symptoms, chips, projects, and tags when debugging or reviewing changes.</p>
-              </div>
+          <div class="tree-shell" aria-label="Simulated knowledge tree">
+            <div class="tree-root">
+              <span class="tree-node tree-node-root">HIVE_WEB</span>
             </div>
-            <div class="pipeline-step">
-              <span class="pipeline-index">02</span>
-              <div>
-                <strong>Read distilled notes</strong>
-                <p>Open a cleaned technical page instead of digging through raw reports or chat logs.</p>
+            <div class="tree-branch">
+              <div class="tree-group">
+                <span class="tree-node tree-node-branch">Projects</span>
+                <div class="tree-children">
+                  <span class="tree-node tree-node-leaf">TelemetryGW_H7</span>
+                  <span class="tree-node tree-node-leaf">QTRM64</span>
+                  <span class="tree-node tree-node-leaf">Firmware_V2</span>
+                </div>
               </div>
-            </div>
-            <div class="pipeline-step">
-              <span class="pipeline-index">03</span>
-              <div>
-                <strong>Reuse prior decisions</strong>
-                <p>Carry lessons, failure patterns, and rollout constraints into the next implementation.</p>
+              <div class="tree-group">
+                <span class="tree-node tree-node-branch">Topics</span>
+                <div class="tree-children">
+                  <span class="tree-node tree-node-leaf">DMA + Cache</span>
+                  <span class="tree-node tree-node-leaf">OTA Rollback</span>
+                  <span class="tree-node tree-node-leaf">I2C Recovery</span>
+                </div>
+              </div>
+              <div class="tree-group">
+                <span class="tree-node tree-node-branch">Knowledge Notes</span>
+                <div class="tree-children">
+                  <span class="tree-node tree-node-leaf">Bug Records</span>
+                  <span class="tree-node tree-node-leaf">ADR / Concepts</span>
+                  <span class="tree-node tree-node-leaf">Tagged Pages</span>
+                </div>
               </div>
             </div>
           </div>
           <div class="console-strip">
-            <span>Source of truth</span>
-            <strong>Hive_Agent handoff -> MySQL knowledge_items -> knowledge pages</strong>
+            <span>Flow</span>
+            <strong>Hive_Agent handoff -> knowledge_items -> project/topic/note tree</strong>
           </div>
         </aside>
       </div>
@@ -163,6 +171,7 @@
             <p class="muted">Open each entry as a dedicated reference page. Search also indexes body text when the API is available.</p>
           </div>
           <div class="knowledge-list knowledge-grid" id="knowledge-list" aria-live="polite"></div>
+          <div class="pagination panel" id="library-pagination" aria-label="Library pagination"></div>
         </div>
       </div>
     </section>

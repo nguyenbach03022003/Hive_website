@@ -1,6 +1,9 @@
 const state = {
   items: [],
+  libraryPage: 1,
 };
+
+const LIBRARY_PAGE_SIZE = 8;
 
 const fallbackItems = [
   {
@@ -84,6 +87,11 @@ function filteredItems() {
   });
 }
 
+function paginationWindow(page, totalPages) {
+  const pages = new Set([1, totalPages, page - 1, page, page + 1]);
+  return [...pages].filter((value) => value >= 1 && value <= totalPages).sort((a, b) => a - b);
+}
+
 function renderOptions() {
   const typeSelect = document.querySelector("#filter-type");
   const statusSelect = document.querySelector("#filter-status");
@@ -104,12 +112,44 @@ function emptyState() {
   return document.querySelector("#empty-state-template")?.content.cloneNode(true);
 }
 
+function renderPagination(totalItems) {
+  const pagination = document.querySelector("#library-pagination");
+  if (!pagination) return;
+
+  const totalPages = Math.max(1, Math.ceil(totalItems / LIBRARY_PAGE_SIZE));
+  state.libraryPage = Math.min(state.libraryPage, totalPages);
+
+  if (totalItems <= LIBRARY_PAGE_SIZE) {
+    pagination.innerHTML = "";
+    pagination.hidden = true;
+    return;
+  }
+
+  const page = state.libraryPage;
+  const pages = paginationWindow(page, totalPages);
+  pagination.hidden = false;
+  pagination.innerHTML = `
+    <div class="pagination__meta">Page ${page} / ${totalPages}</div>
+    <div class="pagination__controls">
+      <button class="button button-soft" type="button" data-page="${page - 1}" ${page === 1 ? "disabled" : ""}>Previous</button>
+      ${pages.map((value) => `
+        <button class="page-chip${value === page ? " is-active" : ""}" type="button" data-page="${value}" aria-current="${value === page ? "page" : "false"}">${value}</button>
+      `).join("")}
+      <button class="button button-soft" type="button" data-page="${page + 1}" ${page === totalPages ? "disabled" : ""}>Next</button>
+    </div>
+  `;
+}
+
 function renderKnowledgeList() {
   const list = document.querySelector("#knowledge-list");
   const counter = document.querySelector("[data-library-count]");
   if (!list) return;
 
   const items = filteredItems();
+  const totalPages = Math.max(1, Math.ceil(items.length / LIBRARY_PAGE_SIZE));
+  state.libraryPage = Math.min(state.libraryPage, totalPages);
+  const start = (state.libraryPage - 1) * LIBRARY_PAGE_SIZE;
+  const pageItems = items.slice(start, start + LIBRARY_PAGE_SIZE);
   if (counter) {
     counter.textContent = `${items.length} record${items.length === 1 ? "" : "s"} in view`;
   }
@@ -117,10 +157,11 @@ function renderKnowledgeList() {
   list.innerHTML = "";
   if (!items.length) {
     list.append(emptyState());
+    renderPagination(0);
     return;
   }
 
-  items.forEach((item) => {
+  pageItems.forEach((item) => {
     const link = document.createElement("a");
     link.className = "record-link fade-up";
     link.href = `/knowledge/${encodeURIComponent(item.slug)}/`;
@@ -139,6 +180,7 @@ function renderKnowledgeList() {
     `;
     list.appendChild(link);
   });
+  renderPagination(items.length);
   revealNow(list);
 }
 
@@ -175,15 +217,24 @@ function renderBoard() {
 
   board.innerHTML = groups.map((group) => {
     const items = state.items.filter((item) => classifyCollection(item) === group.id);
-    const body = items.length
-      ? items.map((item) => `
+    const visibleItems = items.slice(0, 6);
+    const hiddenCount = Math.max(0, items.length - visibleItems.length);
+    const body = visibleItems.length
+      ? visibleItems.map((item) => `
           <a class="board-item" href="/knowledge/${encodeURIComponent(item.slug)}/">
             <strong>${escapeHtml(item.title)}</strong>
             <span>${escapeHtml(item.project || item.type || "knowledge")}</span>
           </a>
         `).join("")
       : '<div class="empty-state"><strong>Empty</strong><span>No notes in this state.</span></div>';
-    return `<article class="board-column fade-up"><h3>${group.title}<span>${items.length}</span></h3><p class="muted">${group.description}</p><div class="board-items">${body}</div></article>`;
+    return `
+      <article class="board-column fade-up">
+        <h3>${group.title}<span>${items.length}</span></h3>
+        <p class="muted">${group.description}</p>
+        <div class="board-items">${body}</div>
+        ${hiddenCount ? `<div class="board-footer"><span class="pill">+${hiddenCount} more</span><a class="board-link" href="#library">Browse full library</a></div>` : ""}
+      </article>
+    `;
   }).join("");
   revealNow(board);
 }
@@ -218,15 +269,28 @@ function clearFilters() {
   document.querySelector("#filter-search").value = "";
   document.querySelector("#filter-type").value = "";
   document.querySelector("#filter-status").value = "";
+  state.libraryPage = 1;
   renderKnowledgeList();
 }
 
 function setupFilters() {
   ["#filter-search", "#filter-type", "#filter-status"].forEach((selector) => {
-    document.querySelector(selector)?.addEventListener("input", renderKnowledgeList);
+    document.querySelector(selector)?.addEventListener("input", () => {
+      state.libraryPage = 1;
+      renderKnowledgeList();
+    });
   });
   document.querySelector("[data-sync]")?.addEventListener("click", refreshLibrary);
   document.querySelector("[data-clear-filters]")?.addEventListener("click", clearFilters);
+  document.querySelector("#library-pagination")?.addEventListener("click", (event) => {
+    const target = event.target.closest("[data-page]");
+    if (!target) return;
+    const nextPage = Number(target.dataset.page);
+    if (!Number.isFinite(nextPage) || nextPage < 1) return;
+    state.libraryPage = nextPage;
+    renderKnowledgeList();
+    document.querySelector("#library")?.scrollIntoView({ block: "start", behavior: "smooth" });
+  });
 }
 
 function setupSearch() {
