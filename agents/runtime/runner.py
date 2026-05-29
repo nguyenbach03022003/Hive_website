@@ -10,7 +10,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-import mysql.connector
 from dotenv import load_dotenv
 from openai import OpenAI
 
@@ -207,6 +206,18 @@ def mysql_connection_config() -> dict[str, object]:
         "password": os.environ.get("DB_PASSWORD", ""),
         "database": os.environ.get("DB_NAME", "hive_web"),
     }
+
+
+def connect_mysql():
+    try:
+        import mysql.connector
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "Missing dependency 'mysql-connector-python'. "
+            "Install agents/runtime/requirements.txt or run "
+            "`.venv\\Scripts\\python.exe -m pip install mysql-connector-python`."
+        ) from exc
+    return mysql.connector.connect(**mysql_connection_config())
 
 
 def call_llm_wiki_api(path: str, *, method: str = "GET", payload: dict[str, object] | None = None, timeout: float = 5.0) -> dict[str, object]:
@@ -1640,7 +1651,7 @@ def sync_knowledge_item_to_db(item: dict[str, object]) -> str:
     body = str(item.get("body") or "")
     updated_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
-    with mysql.connector.connect(**mysql_connection_config()) as connection:
+    with connect_mysql() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
                 """

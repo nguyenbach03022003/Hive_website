@@ -241,7 +241,8 @@ function switchTab(name) {
 function parseQuestionBlocks(content = "") {
   const source = String(content || "");
   const items = [];
-  const questionRegex = /\*\*((?:Q\d+|QN):\s.+?)\*\*\r?\n\*\*Answer:\*\*\s*(.*?)\r?\n(?:\*\*Reasoning(?:\s*\([^)]*\))?:\*\*\s*(.*?)(?=\r?\n\*\*(?:Q\d+|QN):|\r?\n##\s+Author's Answers|\r?\n---|$))?/gs;
+  const questionRegex =
+    /\*\*((?:Q\d+|QN):\s.+?)\*\*\s*\r?\n\*\*Answer:\*\*\s*([^\r\n]*)\r?\n(?:\r?\n)*(?:\*\*Reasoning(?:\s*\([^)]*\))?:\*\*\s*(.*?))?(?=\r?\n(?:\r?\n)*\*\*(?:Q\d+|QN):|\r?\n(?:\r?\n)*##\s+Author's Answers|\r?\n(?:\r?\n)*---|$)/gs;
   let match;
 
   while ((match = questionRegex.exec(source))) {
