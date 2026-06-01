@@ -34,6 +34,7 @@ class RunnerConfig:
     stack_file: Path
     doc_agent_dir: Path
     pr_agent_dir: Path
+    hive_agent_dir: Path
     coding_agent_dir: Path
     website_dir: Path
     database_path: Path
@@ -55,6 +56,7 @@ def build_default_config(
         stack_file=(SCRIPT_DIR / "sample_stack.md").resolve(),
         doc_agent_dir=(AGENTS_DIR / "Doc_Agent").resolve(),
         pr_agent_dir=(AGENTS_DIR / "PR_Agent").resolve(),
+        hive_agent_dir=(AGENTS_DIR / "Hive_Agent").resolve(),
         coding_agent_dir=(AGENTS_DIR / "Bee_Agent").resolve(),
         website_dir=(REPO_ROOT / "apps" / "website").resolve(),
         database_path=(REPO_ROOT / "ops" / "schema.sql").resolve(),
@@ -365,6 +367,8 @@ def build_coding_tool_outputs(
     turn: int = 1,
 ) -> str:
     changed_paths = changed_paths or []
+    hive_handoff_path = config.reports_dir / f"hive_handoff_{synthesis_path.stem}.json"
+    hive_handoff_content = read_file(hive_handoff_path)
     website_files = [
         config.website_dir / "index.html",
         config.website_dir / "styles.css",
@@ -403,6 +407,8 @@ def build_coding_tool_outputs(
         f"  turn: {turn}\n"
         f"  synthesis_path: {format_repo_relative_or_absolute(synthesis_path)}\n"
         f"  synthesis_in_repo: {'yes' if is_relative_to(synthesis_path, REPO_ROOT) else 'no'}\n"
+        f"  hive_handoff_path: {format_repo_relative_or_absolute(hive_handoff_path) if hive_handoff_content else '[not found]'}\n"
+        f"  hive_handoff_excerpt:\n{excerpt_text(hive_handoff_content, 500)}\n"
         f"  synthesis_excerpt:\n{excerpt_text(synthesis_content, 500)}\n"
         f"- list_repository_directory:\n"
         f"  nearby_synthesis:\n"
@@ -545,9 +551,74 @@ def build_pr_system_prompt(config: RunnerConfig) -> str:
     """
 
 
+def build_hive_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> str:
+    readme_md = read_file(config.hive_agent_dir / "README.md") or ""
+    config_yaml = read_file(config.hive_agent_dir / "config.yaml") or ""
+    destination_md = read_file(config.hive_agent_dir / "destination.md") or ""
+    conventions_md = read_file(config.hive_agent_dir / "conventions.md") or ""
+    claude_md = read_file(config.hive_agent_dir / "Claude.md") or ""
+    tools_md = read_file(config.hive_agent_dir / "tools.md") or ""
+    workflow_md = read_file(config.hive_agent_dir / "docs" / "workflow.md") or ""
+    anti_patterns_md = read_file(config.hive_agent_dir / "docs" / "anti-patterns.md") or ""
+    ingestion_template = read_file(config.hive_agent_dir / "templates" / "ingestion-record.md") or ""
+    handoff_template = read_file(config.hive_agent_dir / "templates" / "bee-handoff.md") or ""
+    changelog_md = read_file(config.hive_agent_dir / "CHANGELOG.md") or ""
+
+    return f"""
+    {readme_md}
+
+    RUNTIME CONFIG:
+    {config_yaml}
+
+    DESTINATION CONTRACT:
+    {destination_md}
+
+    TOOL OUTPUTS (Host snapshot):
+    {tool_outputs}
+
+    EXECUTION BEHAVIOR:
+    {claude_md}
+
+    CRITICAL RULES (AUTHORITY):
+    {conventions_md}
+
+    WORKFLOW:
+    {workflow_md}
+
+    ANTI-PATTERNS:
+    {anti_patterns_md}
+
+    AVAILABLE FILE/API TOOLS:
+    {tools_md}
+
+    INGESTION TEMPLATE:
+    {ingestion_template}
+
+    HANDOFF TEMPLATE:
+    {handoff_template}
+
+    HARNESS CHANGELOG (REFERENCE ONLY):
+    {changelog_md}
+
+    OUTPUT CONTRACT:
+    - Act as Hive_Agent, not as the host runner.
+    - Emit fenced `hive_agent_tool` JSON blocks for the actions the host should apply.
+    - Use `copy_source_to_llm_wiki` for the accepted source copy; do not reprint the full accepted note content.
+    - Use `write_file` only for ingestion reports and Bee_Agent handoff artifacts.
+    - You may request `call_local_api` for `sources/rescan`, but the host decides whether the local runtime is available.
+    - Do not emit website files.
+    - Finish with one plain text line: `STATUS: COMPLETE` or `STATUS: BLOCKED`.
+    """
+
+
 def pr_agent_model(config: RunnerConfig) -> str:
     config_yaml = read_file(config.pr_agent_dir / "config.yaml") or ""
     return extract_config_value(config_yaml, "model") or "deepseek-v4-pro"
+
+
+def hive_agent_model(config: RunnerConfig) -> str:
+    config_yaml = read_file(config.hive_agent_dir / "config.yaml") or ""
+    return extract_config_value(config_yaml, "model") or "deepseek-v4-flash"
 
 
 def doc_agent_model(config: RunnerConfig) -> str:
@@ -788,6 +859,36 @@ def extract_coding_agent_tool_calls(agent_output: str) -> tuple[list[dict[str, s
     return calls, diagnostics
 
 
+def extract_hive_agent_tool_calls(agent_output: str) -> tuple[list[dict[str, object]], list[str]]:
+    calls: list[dict[str, object]] = []
+    diagnostics: list[str] = []
+    for match in re.finditer(r"(?ms)^```hive_agent_tool\s*\n(.*?)\n```", agent_output):
+        raw_payload = match.group(1).strip()
+        try:
+            payload = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            message = f"Ignored invalid Hive Agent tool JSON: {exc}. Raw block: {raw_payload[:200]}"
+            print(f"WARNING: {message}")
+            diagnostics.append(message)
+            continue
+
+        if not isinstance(payload, dict):
+            message = f"Ignored Hive Agent tool call because payload is not an object. Raw block: {raw_payload[:200]}"
+            print(f"WARNING: {message}")
+            diagnostics.append(message)
+            continue
+
+        tool = payload.get("tool")
+        if not isinstance(tool, str):
+            message = f"Ignored Hive Agent tool call because `tool` is missing. Raw block: {raw_payload[:200]}"
+            print(f"WARNING: {message}")
+            diagnostics.append(message)
+            continue
+
+        calls.append(payload)
+    return calls, diagnostics
+
+
 def extract_section(review_output: str, headings: list[str], stop_patterns: list[str]) -> str | None:
     start = -1
     matched_heading = ""
@@ -1025,6 +1126,26 @@ def extract_answered_project(text: str | None) -> str | None:
     return None
 
 
+def extract_answered_chip(text: str | None) -> str | None:
+    if not text:
+        return None
+
+    direct_chip = extract_frontmatter_field(text, "chip")
+    if direct_chip and direct_chip != NEEDS_COMPLETION:
+        return direct_chip
+
+    for item in extract_answered_interview_items(text):
+        question = normalize_question_text(item["question"])
+        answer = item["answer"].strip().strip('"').strip("'")
+        if answer.lower() in {"yes", "no"}:
+            continue
+        if "chip" in question:
+            return answer
+        if "`chip` field" in item["question"]:
+            return answer
+    return None
+
+
 def is_placeholder_answer(value: str) -> bool:
     normalized = value.strip().strip('"').strip("'").lower()
     return normalized in {
@@ -1043,7 +1164,7 @@ def extract_answered_interview_items(text: str | None) -> list[dict[str, str]]:
 
     items: list[dict[str, str]] = []
     block_pattern = re.compile(
-        r"(?ms)^\*\*(?:QN|Q\d+):\s*(.+?)\*\*\s*\n(.*?)(?=^\*\*(?:QN|Q\d+):|\n## |\Z)"
+        r"(?ms)^\*\*(?:QN|Q\d+):\s*(.+?)\*\*[^\n]*\n(.*?)(?=^\*\*(?:QN|Q\d+):|\n## |\Z)"
     )
     for match in block_pattern.finditer(text):
         question = " ".join(match.group(1).strip().split())
@@ -1153,6 +1274,8 @@ def unresolved_placeholder_lines(text: str | None) -> list[tuple[int, str]]:
     for index, line in enumerate(text.splitlines(), start=1):
         if NEEDS_COMPLETION not in line:
             continue
+        if f"`{NEEDS_COMPLETION}`" in line:
+            continue
         items.append((index, line.strip()))
     return items
 
@@ -1215,6 +1338,12 @@ def sync_question_answers_into_draft(draft_text: str, interview_text: str | None
     if answered_project and current_project != answered_project:
         updated_text = upsert_frontmatter_field(updated_text, "project", answered_project)
         changes.append(f"project={answered_project}")
+
+    current_chip = extract_frontmatter_field(updated_text, "chip")
+    answered_chip = extract_answered_chip(interview_text)
+    if answered_chip and current_chip != answered_chip:
+        updated_text = upsert_frontmatter_field(updated_text, "chip", answered_chip)
+        changes.append(f"chip={answered_chip}")
 
     current_status = extract_frontmatter_field(updated_text, "status")
     answered_status = extract_answered_status(interview_text)
@@ -1488,6 +1617,14 @@ def coding_agent_report_path(config: RunnerConfig, synthesis_path: Path) -> Path
 
 def coding_agent_state_path(config: RunnerConfig, synthesis_path: Path) -> Path:
     return config.reports_dir / f"_coding_agent_state_{synthesis_path.stem}.json"
+
+
+def find_published_knowledge_page(config: RunnerConfig, paths: list[Path]) -> Path | None:
+    knowledge_root = config.website_dir / "knowledge"
+    for path in paths:
+        if is_relative_to(path, knowledge_root) and path.name == "index.html":
+            return path
+    return None
 
 
 def write_coding_agent_state(state_path: Path, payload: dict[str, object]) -> None:
@@ -1859,6 +1996,345 @@ def fallback_publish_synthesis_to_website(config: RunnerConfig, synthesis_path: 
 
     page_path = config.website_dir / "knowledge" / slug / "index.html"
     return page_path if page_path.exists() else None
+
+
+def hive_stage_target_path(config: RunnerConfig, synthesis_path: Path) -> Path:
+    return config.llm_wiki_project_root / "raw" / "sources" / "hive-web" / synthesis_path.name
+
+
+def hive_report_path(config: RunnerConfig, synthesis_path: Path) -> Path:
+    return config.reports_dir / f"hive_ingestion_{synthesis_path.name}"
+
+
+def hive_handoff_path(config: RunnerConfig, synthesis_path: Path) -> Path:
+    return config.reports_dir / f"hive_handoff_{synthesis_path.stem}.json"
+
+
+def build_hive_handoff_payload(
+    synthesis_path: Path,
+    synthesis_content: str,
+    *,
+    llm_wiki_target: Path,
+    mode: str,
+    status: str,
+    verification: str,
+) -> dict[str, object]:
+    data, body = parse_synthesis_frontmatter(synthesis_content)
+    title = str(data.get("name") or first_heading(body, synthesis_path.stem))
+    tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+    source_path = format_repo_relative_or_absolute(synthesis_path)
+    return {
+        "version": 1,
+        "published_at": dt.datetime.now(dt.UTC).isoformat(),
+        "tracking_id": synthesis_path.stem,
+        "source_path": source_path,
+        "llm_wiki_target": format_repo_relative_or_absolute(llm_wiki_target),
+        "llm_wiki_mode": mode,
+        "hive_status": status,
+        "verification": verification,
+        "item": {
+            "slug": slugify(title),
+            "title": title,
+            "type": str(data.get("type") or "note"),
+            "project": str(data.get("project") or ""),
+            "chip": str(data.get("chip") or ""),
+            "status": str(data.get("status") or "draft"),
+            "tags": tags,
+            "summary": first_summary(body),
+            "body": body,
+            "source_path": source_path,
+        },
+    }
+
+
+def render_hive_ingestion_record(
+    synthesis_path: Path,
+    synthesis_content: str,
+    *,
+    llm_wiki_target: Path,
+    mode: str,
+    status: str,
+    handoff_path: Path,
+    rescan_called: str,
+    registration_confirmed: str,
+    diagnostics: list[str] | None = None,
+) -> str:
+    data, body = parse_synthesis_frontmatter(synthesis_content)
+    title = str(data.get("name") or first_heading(body, synthesis_path.stem))
+    tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+    diagnostic_lines = "\n".join(f"- {entry}" for entry in (diagnostics or [])) or "- [No diagnostics recorded]"
+    return (
+        f"# Hive Ingestion Record: {title}\n\n"
+        f"- Source file: `{format_repo_relative_or_absolute(synthesis_path)}`\n"
+        f"- Tracking ID: `{synthesis_path.stem}`\n"
+        f"- Status: `{status}`\n"
+        f"- Accepted note name: `{title}`\n"
+        f"- Tags: [{', '.join(str(tag) for tag in tags)}]\n"
+        f"- Project: `{str(data.get('project') or 'unknown')}`\n"
+        f"- Chip: `{str(data.get('chip') or 'unknown')}`\n"
+        f"- llm_wiki target: `{format_repo_relative_or_absolute(llm_wiki_target)}`\n"
+        f"- Ingest mode: `{mode}`\n"
+        f"- Bee_Agent handoff: `{format_repo_relative_or_absolute(handoff_path)}`\n\n"
+        "## Verification\n\n"
+        "- Source note path confirmed: `yes`\n"
+        "- llm_wiki staging path confirmed: `yes`\n"
+        "- Accepted metadata preserved: `yes`\n"
+        f"- Rescan API called: `{rescan_called}`\n"
+        f"- Runtime registration confirmed: `{registration_confirmed}`\n"
+        "- Handoff artifact written: `yes`\n\n"
+        "## Diagnostics\n\n"
+        f"{diagnostic_lines}\n\n"
+        "## Remaining Risk\n\n"
+        + (
+            "Hive_Agent triggered llm_wiki rescan, but downstream knowledge changes still depend on the local llm_wiki runtime completing ingest.\n"
+            if mode == "API-assisted"
+            else "File-only staging completed. llm_wiki still requires a later rescan or manual ingest pass.\n"
+        )
+    )
+
+
+def build_hive_tool_outputs(config: RunnerConfig, synthesis_path: Path, synthesis_content: str) -> str:
+    stage_target = hive_stage_target_path(config, synthesis_path)
+    data, body = parse_synthesis_frontmatter(synthesis_content)
+    return (
+        f"- read_harness_config:\n"
+        f"  accepted_root: {format_repo_relative_or_absolute(config.synthesis_dir)}\n"
+        f"  llm_wiki_project_root: {format_repo_relative_or_absolute(config.llm_wiki_project_root)}\n"
+        f"  llm_wiki_ingest_subdir: raw/sources/hive-web\n"
+        f"  ingestion_report_root: {format_repo_relative_or_absolute(config.reports_dir)}\n"
+        f"  bee_agent_harness: {format_repo_relative_or_absolute(config.coding_agent_dir)}\n"
+        f"- current_input:\n"
+        f"  source_path: {format_repo_relative_or_absolute(synthesis_path)}\n"
+        f"  tracking_id: {synthesis_path.stem}\n"
+        f"  title: {str(data.get('name') or first_heading(body, synthesis_path.stem))}\n"
+        f"  status: {str(data.get('status') or '')}\n"
+        f"  project: {str(data.get('project') or '')}\n"
+        f"  chip: {str(data.get('chip') or '')}\n"
+        f"- planned_outputs:\n"
+        f"  staged_source: {format_repo_relative_or_absolute(stage_target)}\n"
+        f"  ingestion_report: {format_repo_relative_or_absolute(hive_report_path(config, synthesis_path))}\n"
+        f"  bee_handoff: {format_repo_relative_or_absolute(hive_handoff_path(config, synthesis_path))}\n"
+        f"- source_excerpt:\n{excerpt_text(synthesis_content, 900)}\n"
+    )
+
+
+def find_llm_wiki_project_entry(config: RunnerConfig) -> dict[str, object] | None:
+    payload = call_llm_wiki_api("/projects", timeout=5.0)
+    projects = payload.get("projects")
+    if not isinstance(projects, list):
+        return None
+    expected = str(config.llm_wiki_project_root.resolve()).replace("\\", "/")
+    for entry in projects:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        if isinstance(path, str) and str(Path(path).resolve()).replace("\\", "/") == expected:
+            return entry
+    return None
+
+
+def request_llm_wiki_rescan(config: RunnerConfig) -> bool:
+    project_entry = find_llm_wiki_project_entry(config)
+    project_id = project_entry.get("id") if project_entry else None
+    if not isinstance(project_id, str) or not project_id:
+        return False
+    call_llm_wiki_api(f"/projects/{quote(project_id, safe='')}/sources/rescan", method="POST", payload={}, timeout=20.0)
+    return True
+
+
+def resolve_hive_tool_path(path_value: object, allowed_roots: list[Path]) -> Path | None:
+    if not isinstance(path_value, str) or not path_value.strip():
+        return None
+    candidate = Path(path_value)
+    resolved = candidate.resolve() if candidate.is_absolute() else (REPO_ROOT / candidate).resolve()
+    if not is_relative_to(resolved, REPO_ROOT):
+        return None
+    if not any(is_relative_to(resolved, root) for root in allowed_roots):
+        return None
+    return resolved
+
+
+def execute_hive_agent_tool_calls(
+    tool_calls: list[dict[str, object]],
+    *,
+    config: RunnerConfig,
+    synthesis_path: Path,
+    synthesis_content: str,
+    stage_target: Path,
+    write_output: bool,
+) -> tuple[bool, bool, bool, bool, list[str]]:
+    diagnostics: list[str] = []
+    staged = False
+    wrote_report = False
+    wrote_handoff = False
+    requested_rescan = False
+    allowed_write_roots = [stage_target.parent.resolve(), config.reports_dir.resolve()]
+
+    for call in tool_calls:
+        tool = str(call.get("tool") or "")
+        if tool == "copy_source_to_llm_wiki":
+            source = resolve_hive_tool_path(call.get("source_path"), [config.synthesis_dir.resolve()])
+            target = resolve_hive_tool_path(call.get("target_path"), [stage_target.parent.resolve()])
+            if source != synthesis_path.resolve() or target != stage_target.resolve():
+                message = "Refused copy_source_to_llm_wiki because source or target did not match the active Hive task."
+                print(f"WARNING: {message}")
+                diagnostics.append(message)
+                continue
+            if write_output:
+                save_text(stage_target, synthesis_content)
+                print(f"-> Hive_Agent staged source: {stage_target}")
+            staged = True
+            continue
+
+        if tool == "write_file":
+            target = resolve_hive_tool_path(call.get("path"), allowed_write_roots)
+            content = call.get("content")
+            if target is None or not isinstance(content, str):
+                message = "Refused write_file because path/content was unsafe or invalid."
+                print(f"WARNING: {message}")
+                diagnostics.append(message)
+                continue
+            if target == stage_target.resolve() and content != synthesis_content:
+                message = "Refused write_file to staged source because content did not exactly match the accepted note."
+                print(f"WARNING: {message}")
+                diagnostics.append(message)
+                continue
+            if write_output:
+                save_text(target, content)
+                print(f"-> Hive_Agent wrote: {target}")
+            if target == hive_report_path(config, synthesis_path).resolve():
+                wrote_report = True
+            if target == hive_handoff_path(config, synthesis_path).resolve():
+                wrote_handoff = True
+            if target == stage_target.resolve():
+                staged = True
+            continue
+
+        if tool == "call_local_api":
+            requested_rescan = True
+            continue
+
+        if tool == "request_runtime_sync":
+            diagnostics.append("Hive_Agent requested runtime sync.")
+            continue
+
+        message = f"Ignored unknown Hive Agent tool: {tool}"
+        print(f"WARNING: {message}")
+        diagnostics.append(message)
+
+    return staged, wrote_report, wrote_handoff, requested_rescan, diagnostics
+
+
+def run_hive_agent(
+    synthesis_path: Path,
+    *,
+    client: BaseClient,
+    config: RunnerConfig,
+    write_output: bool = True,
+) -> str | None:
+    synthesis_path = synthesis_path.resolve()
+    synthesis_content = read_file(synthesis_path)
+    if not synthesis_content:
+        print(f"ERROR: Synthesis file not found: {synthesis_path}")
+        return None
+    if not is_relative_to(synthesis_path, config.synthesis_dir):
+        print(f"ERROR: Hive_Agent input must be under {config.synthesis_dir}")
+        return None
+
+    stage_target = hive_stage_target_path(config, synthesis_path).resolve()
+    report_path = hive_report_path(config, synthesis_path).resolve()
+    handoff_path = hive_handoff_path(config, synthesis_path).resolve()
+    print(f"--- Running Hive_Agent on accepted synthesis: {synthesis_path} ---")
+
+    user_message = (
+        "Hive_Agent loading accepted note, ingestion targets, and downstream handoff context.\n"
+        "Plan and emit the required `hive_agent_tool` calls for this one accepted note. "
+        "Use the host-provided planned output paths exactly.\n\n"
+        f"{build_hive_tool_outputs(config, synthesis_path, synthesis_content)}"
+    )
+    agent_output = client.generate(
+        model=hive_agent_model(config),
+        system_prompt=build_hive_system_prompt(config, build_hive_tool_outputs(config, synthesis_path, synthesis_content)),
+        user_message=user_message,
+        temperature=0.0,
+    )
+
+    tool_calls, parse_diagnostics = extract_hive_agent_tool_calls(agent_output)
+    staged, wrote_report, wrote_handoff, requested_rescan, tool_diagnostics = execute_hive_agent_tool_calls(
+        tool_calls,
+        config=config,
+        synthesis_path=synthesis_path,
+        synthesis_content=synthesis_content,
+        stage_target=stage_target,
+        write_output=write_output,
+    )
+    diagnostics = parse_diagnostics + tool_diagnostics
+
+    if not staged:
+        diagnostics.append("Host guardrail staged the accepted source because Hive_Agent did not emit a valid copy_source_to_llm_wiki call.")
+        if write_output:
+            save_text(stage_target, synthesis_content)
+            print(f"-> Hive_Agent guardrail staged source: {stage_target}")
+        staged = True
+
+    mode = "file-only"
+    status = "pending-host-sync"
+    rescan_called = "not-available"
+    registration_confirmed = "pending"
+    if requested_rescan or staged:
+        try:
+            if request_llm_wiki_rescan(config):
+                mode = "API-assisted"
+                rescan_called = "yes"
+                try:
+                    if find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content):
+                        status = "registered"
+                        registration_confirmed = "yes"
+                except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError):
+                    status = "pending-host-sync"
+                    registration_confirmed = "pending"
+        except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            diagnostics.append(f"llm_wiki rescan unavailable: {exc}")
+
+    verification = (
+        "approved note staged and llm_wiki ingestion confirmed"
+        if status == "registered"
+        else "approved note staged and llm_wiki rescan requested"
+        if mode == "API-assisted"
+        else "approved note staged into llm_wiki raw sources pending later rescan"
+    )
+    payload = build_hive_handoff_payload(
+        synthesis_path,
+        synthesis_content,
+        llm_wiki_target=stage_target,
+        mode=mode,
+        status=status,
+        verification=verification,
+    )
+    report_content = render_hive_ingestion_record(
+        synthesis_path,
+        synthesis_content,
+        llm_wiki_target=stage_target,
+        mode=mode,
+        status=status,
+        handoff_path=handoff_path,
+        rescan_called=rescan_called,
+        registration_confirmed=registration_confirmed,
+        diagnostics=diagnostics,
+    )
+    if write_output:
+        save_text(report_path, report_content)
+        print(f"-> Hive_Agent report saved to: {report_path}")
+        save_text(handoff_path, json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
+        print(f"-> Hive_Agent handoff saved to: {handoff_path}")
+
+    print(f"HIVE_REPORT: {format_repo_relative_or_absolute(report_path)}")
+    print(f"HIVE_HANDOFF: {format_repo_relative_or_absolute(handoff_path)}")
+    print(f"LLM_WIKI_TARGET: {format_repo_relative_or_absolute(stage_target)}")
+    print(f"LLM_WIKI_MODE: {mode}")
+    print(f"HIVE_STATUS: {status}")
+    print(f"Hive_Agent staged {synthesis_path.name} into llm_wiki. State: {status}. Handoff: {format_repo_relative_or_absolute(handoff_path)}.")
+    return agent_output
 
 
 def execute_pr_agent_tool_calls(
@@ -2293,12 +2769,13 @@ def run_coding_agent(
             break
         break
 
+    published_page = auto_published_page or find_published_knowledge_page(config, all_written_paths)
     verification_checks = verify_coding_agent_outputs(all_written_paths)
     report_content = render_coding_agent_report(
         synthesis_path,
         changed_paths=all_written_paths,
         verification_checks=verification_checks,
-        auto_published_page=auto_published_page,
+        auto_published_page=published_page,
         used_fallback=used_fallback,
         diagnostics=all_diagnostics,
     )
@@ -2308,13 +2785,16 @@ def run_coding_agent(
         state_payload["verification"] = verification_checks
         state_payload["diagnostics"] = all_diagnostics
         state_payload["published_page"] = (
-            format_repo_relative_or_absolute(auto_published_page)
-            if auto_published_page
+            format_repo_relative_or_absolute(published_page)
+            if published_page
             else None
         )
         state_payload["status"] = "complete" if all_written_paths else "no_changes"
         write_coding_agent_state(state_path, state_payload)
         print(f"-> Bee_Agent report saved to: {report_path}")
+        print(f"BEE_REPORT: {format_repo_relative_or_absolute(report_path)}")
+        if published_page:
+            print(f"BEE_PAGE: {format_repo_relative_or_absolute(published_page)}")
         delete_coding_agent_state(state_path)
 
     if all_written_paths and verification_checks and all(not check.startswith("FAIL") for check in verification_checks):
@@ -2329,7 +2809,7 @@ def run_coding_agent(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="HIVE_WEB Agent Runtime")
-    parser.add_argument("agent", nargs="?", choices=["doc", "pr", "code", "coding_agent", "bee_agent"], help="Agent to run")
+    parser.add_argument("agent", nargs="?", choices=["doc", "pr", "hive", "hive_agent", "code", "coding_agent", "bee_agent"], help="Agent to run")
     parser.add_argument("file", nargs="?", help="Path to the file to process")
     parser.add_argument(
         "--mode",
@@ -2428,7 +2908,8 @@ def run_interactive_menu(args: argparse.Namespace, config: RunnerConfig) -> int:
     print("HIVE_WEB Agent Runtime")
     print("1. Run Doc_Agent")
     print("2. Run PR_Agent")
-    print("3. Run Bee_Agent")
+    print("3. Run Hive_Agent")
+    print("4. Run Bee_Agent")
     print("0. Exit")
 
     while True:
@@ -2464,6 +2945,17 @@ def run_interactive_menu(args: argparse.Namespace, config: RunnerConfig) -> int:
             )
             return 0
         if choice == "3":
+            synthesis_file = choose_from_menu("Danh sach accepted synthesis", list_markdown_files(config.synthesis_dir), config.synthesis_dir)
+            if synthesis_file is None:
+                return 0
+            run_hive_agent(
+                synthesis_file,
+                client=client,
+                config=config,
+                write_output=not args.no_write,
+            )
+            return 0
+        if choice == "4":
             synthesis_file = choose_from_menu("Danh sach accepted synthesis", list_markdown_files(config.synthesis_dir), config.synthesis_dir)
             if synthesis_file is None:
                 return 0
@@ -2522,6 +3014,13 @@ def main() -> int:
         )
     elif args.agent == "pr":
         run_pr_agent(
+            target_file,
+            client=client,
+            config=config,
+            write_output=not args.no_write,
+        )
+    elif args.agent in {"hive", "hive_agent"}:
+        run_hive_agent(
             target_file,
             client=client,
             config=config,

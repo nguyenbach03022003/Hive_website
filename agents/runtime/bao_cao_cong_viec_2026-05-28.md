@@ -1,161 +1,103 @@
-# Báo cáo công việc đã thực hiện trong `agents/runtime`
+# Bao cao cong viec - Hang muc 2
 
-## 1. Mục tiêu hạng mục
+Ngay bao cao: 2026-05-28
 
-Thư mục `agents/runtime` đã được phát triển thành một runtime dùng chung để điều phối 3 agent trong hệ thống HIVE_WEB:
+## 1. Pham vi thuc hien
 
-- `Doc_Agent`: tạo bản nháp tài liệu từ raw note.
-- `PR_Agent`: review bản nháp, đánh giá chất lượng và yêu cầu làm rõ nếu còn thiếu.
-- `Bee_Agent`: nhận synthesis đã được duyệt và thực hiện bước publish/tích hợp sang website.
+Hang muc 2 moi dung o muc xay dung lop harness cho cac agent va tao moi truong runner/tool de thu nghiem tren demo website HIVE_WEB. Phan nay chua duoc xem la mot he thong agent hoan chinh dua vao van hanh thuc te.
 
-Ngoài luồng chạy cơ bản, runtime hiện đã hỗ trợ cả chế độ chạy cổ điển (`classic`) và vòng lặp nhiều lượt (`langgraph`) cho Coding/Bee agent.
+Pham vi da lam gom:
 
-## 2. Những phần đã làm
+- Xay dung harness cho 4 agent: `Doc_Agent`, `PR_Agent`, `Hive_Agent`, `Bee_Agent`.
+- Xay dung runner co mot so tool can thiet de doc/ghi file, nap prompt, goi model, xu ly output va luu report.
+- Tao demo workflow tren website de kiem tra luong xu ly tai lieu noi bo.
+- Tao mot so artifact mau trong `workspace/` de kiem thu pipeline.
 
-### 2.1. Xây dựng runtime hợp nhất cho 3 agent
+## 2. Cac phan da xay dung
 
-File [runner.py](C:\Users\hop\Documents\GitHub\Hive_website\agents\runtime\runner.py) hiện là trung tâm điều phối chính, đã triển khai:
+### 2.1. Lop harness cho 4 agent
 
-- Cấu hình đường dẫn chuẩn cho `raw`, `draft`, `question_draft`, `report`, `synthesis`, `website`.
-- CLI thống nhất để chạy các tác vụ `doc`, `pr`, `code`.
-- Hỗ trợ chọn engine `classic` hoặc `langgraph` cho tác vụ coding/publish.
-- Hỗ trợ nạp cấu hình từ `.env` gốc của repo và `.env` cục bộ trong `agents/runtime`.
-- Hỗ trợ `fixture mode` để test agent bằng response mẫu mà không cần gọi model thật.
+Da tao cau truc harness rieng cho tung agent trong thu muc `agents/`:
 
-### 2.2. Bổ sung logic xử lý tài liệu và kiểm tra đầu ra
+- `Doc_Agent`: dinh nghia cach chuyen raw note thanh ban draft co cau truc.
+- `PR_Agent`: dinh nghia cach review draft, dua ra verdict `PASS`, `CLARIFY`, hoac `FAIL`.
+- `Hive_Agent`: dinh nghia vai tro staging note da duyet vao `llm_wiki` va tao handoff cho `Bee_Agent`.
+- `Bee_Agent`: dinh nghia vai tro publish noi dung da duyet sang knowledge website.
 
-Trong `runner.py`, hệ thống đã có các nhóm chức năng quan trọng:
+Moi harness da co cac thanh phan chinh nhu operating instructions, config, destination contract, conventions, tool contract va template lien quan. Day la lop mo ta hanh vi, ranh gioi trach nhiem va quy tac dau ra cho tung agent.
 
-- Đọc metadata từ raw note như `Project`, `Chip`, `Toolchain`, `RTOS`, `Author`.
-- Tìm kiếm tài liệu liên quan trong repo để tăng ngữ cảnh cho Doc Agent.
-- Tìm kiếm dữ liệu từ LLM Wiki API.
-- Trích xuất và chuẩn hóa frontmatter của draft/synthesis.
-- Đồng bộ câu trả lời phỏng vấn từ `question_draft` vào draft.
-- Phát hiện placeholder chưa hoàn tất như `[Needs completion]`.
-- Tách và thực thi tool call do PR Agent hoặc Coding Agent sinh ra.
-- Sinh report cho quá trình chạy Coding/Bee agent.
+### 2.2. Runner va mot so tool thu nghiem
 
-Điều này cho thấy runtime không còn là script gọi model đơn giản, mà đã có kiểm tra trạng thái, hậu xử lý nội dung và ràng buộc chất lượng đầu ra.
+Da xay dung `agents/runtime/runner.py` lam runner thu nghiem cho cac agent. Runner hien co mot so chuc nang:
 
-### 2.3. Triển khai engine LangGraph cho Coding/Bee agent
+- Nap cau hinh va prompt tu cac harness.
+- Chay agent theo CLI voi cac mode nhu `doc`, `pr`, `hive`, `bee_agent`.
+- Doc raw note, draft, synthesis va mot so file ngu canh trong repo.
+- Parse output tu model.
+- Thuc thi mot so tool call dang JSON fence nhu `pr_agent_tool`, `coding_agent_tool`, `hive_agent_tool`.
+- Ghi draft, question file, synthesis, ingestion report, handoff JSON va publish report.
+- Ho tro fixture mode de test bang response mau ma khong can goi model that.
 
-File [langgraph_engine.py](C:\Users\hop\Documents\GitHub\Hive_website\agents\runtime\langgraph_engine.py) đã bổ sung:
+Runner nay moi la cong cu dieu phoi va kiem thu cuc bo. No chua phai mot runtime agent san xuat hoan chinh.
 
-- Mô hình trạng thái `GraphState` để theo dõi nhiều vòng xử lý.
-- Cơ chế tạo prompt theo từng lượt dựa trên quan sát mới của repo.
-- Vòng lặp đóng giữa model output, tool call, ghi file, xác minh và quyết định tiếp tục/dừng.
-- Cơ chế `STATUS: CONTINUE` và `STATUS: COMPLETE`.
-- Ghi lại state/report để theo dõi quá trình publish nhiều bước.
-- Fallback publish sang website khi cần.
+### 2.3. Cong cu trace va debug
 
-Đây là phần nâng cấp đáng kể so với cách chạy một lượt, vì cho phép Coding Agent quan sát kết quả rồi tự sửa tiếp ở vòng sau.
+Da xay dung `agents/runtime/trace_agent.py` de boc qua trinh goi agent va luu lai request/response:
 
-### 2.4. Bổ sung công cụ trace để debug prompt/response
+- Luu system prompt va user message.
+- Luu response cua model.
+- Tao manifest cho tung lan chay.
+- Ho tro xem trace de debug prompt va hanh vi agent.
 
-File [trace_agent.py](C:\Users\hop\Documents\GitHub\Hive_website\agents\runtime\trace_agent.py) đã được thêm mới để:
+Phan trace giup kiem tra agent da nhan dung harness/context hay chua va ho tro chinh sua prompt trong qua trinh thu nghiem.
 
-- Bọc client thật bằng `TracingClient`.
-- Ghi lại từng request/response ở dạng JSON.
-- Lưu manifest của mỗi run.
-- Theo dõi live thư mục trace bằng chế độ `--watch`.
-- Hỗ trợ GUI desktop để xem trace trực quan.
+### 2.4. Demo workflow tren website
 
-Kết quả là có thể kiểm tra chính xác model đã nhận prompt gì và trả về gì, rất hữu ích khi debug prompt, audit chất lượng agent và phân tích lỗi workflow.
+Da tao demo website/workflow de thu luong xu ly tai lieu:
 
-### 2.5. Hoàn thiện tài liệu sử dụng và phụ thuộc
+- Tao case tu raw note.
+- Chay `Doc_Agent` de sinh draft.
+- Chay `PR_Agent` de review va tao question neu can.
+- Approve note sau khi dat dieu kien.
+- Chay `Hive_Agent` de staging/handoff.
+- Chay `Bee_Agent` de publish ra knowledge page.
 
-Các file [README.md](C:\Users\hop\Documents\GitHub\Hive_website\agents\runtime\README.md), [requirements.txt](C:\Users\hop\Documents\GitHub\Hive_website\agents\runtime\requirements.txt), [sample_stack.md](C:\Users\hop\Documents\GitHub\Hive_website\agents\runtime\sample_stack.md) đã thể hiện:
+Website hien dong vai tro demo/test workflow, giup quan sat cac buoc agent va artifact sinh ra. Day chua phai san pham hoan thien cho nguoi dung cuoi.
 
-- Hướng dẫn setup và chạy CLI.
-- Mô tả đường đi dữ liệu trong runtime.
-- Ví dụ chạy Doc/PR/Bee agent.
-- Ví dụ trace và watcher mode.
-- Khai báo các dependency chính: `openai`, `python-dotenv`, `mysql-connector-python`, `langgraph`.
+## 3. Ket qua thu nghiem
 
-## 3. Kết quả đầu ra đã tạo được
+Da tao duoc mot so artifact mau trong `workspace/`, bao gom:
 
-Runtime không chỉ được viết xong mà đã chạy ra kết quả thực tế trong `workspace`.
+- Raw note trong `workspace/raw/`.
+- Draft trong `workspace/wiki/private/_draft/`.
+- Question draft trong `workspace/wiki/private/question_draft/`.
+- Synthesis note trong `workspace/wiki/synthesis/`.
+- Review report trong `workspace/report/`.
+- Hive ingestion report va handoff JSON trong `workspace/report/`.
+- Mot so knowledge page demo trong `apps/website/knowledge/`.
+- Trace request/response trong `workspace/report/agent_traces/`.
 
-### 3.1. Draft và question draft
+Nhung artifact nay dung de chung minh runner va demo workflow co the chay qua cac buoc co ban. Chung chua nen duoc xem la bang chung he thong da hoan thien day du.
 
-Đã sinh các bản nháp và câu hỏi làm rõ, tiêu biểu:
+## 4. Danh gia hien trang
 
-- `workspace/wiki/private/_draft/2026-05-28-uart-dma-cache-invalidate.md`
-- `workspace/wiki/private/_draft/2026-05-28-i2c-bus-recovery-timeout.md`
-- `workspace/wiki/private/question_draft/2026-05-28-uart-dma-cache-invalidate-questions.md`
-- `workspace/wiki/private/question_draft/2026-05-28-i2c-bus-recovery-timeout-questions.md`
+Trang thai hien tai:
 
-Điều này chứng minh luồng Doc Agent và bước sinh câu hỏi bổ sung đã hoạt động.
+- Da co khung harness cho 4 agent.
+- Da co runner thu nghiem co kha nang nap harness, goi model va thuc thi mot so tool.
+- Da co demo website de test luong tu raw note den publish knowledge page.
+- Da co trace/debug de quan sat prompt va response.
 
-### 3.2. Review report của PR Agent
+Gioi han hien tai:
 
-Đã có các báo cáo review như:
+- Logic agent van con phu thuoc nhieu vao runner va host guardrail.
+- Tool set moi o muc can thiet cho demo, chua duoc chuan hoa thanh API/onboarding san xuat.
+- Chua co bo test tu dong day du cho parse, validation, tool execution va workflow end-to-end.
+- Chua co co che quan ly loi, retry, permission, audit va rollback hoan chinh.
+- Cac agent moi duoc kiem thu tren mot website demo, chua duoc tach thanh nen tang dung chung.
 
-- `workspace/report/review_report_2026-05-28-uart-dma-cache-invalidate.md`
-- `workspace/report/review_report_2026-05-28-i2c-bus-recovery-timeout.md`
+## 5. Ket luan
 
-Trong đó:
+Hang muc 2 da hoan thanh o muc xay dung nen tang thu nghiem: co harness cho 4 agent, co runner voi mot so tool, co trace/debug va co demo website de kiem tra workflow.
 
-- Case `uart-dma-cache-invalidate` đã đạt `PASS` sau khi tích hợp đủ evidence/phần còn thiếu.
-- Case `i2c-bus-recovery-timeout` đang ở trạng thái `CLARIFY` vì còn thiếu thông tin về thời điểm lỗi xuất hiện lần đầu và version HAL chính xác.
-
-Điều này cho thấy quy trình review tự động đã phân loại được note đủ điều kiện publish và note cần hỏi thêm.
-
-### 3.3. Synthesis và publish knowledge
-
-Đã tạo được synthesis/canonical note và nội dung knowledge liên quan, ví dụ:
-
-- `workspace/wiki/synthesis/2026-05-28-uart-dma-cache-invalidate.md`
-- `workspace/wiki/synthesis/2026-05-28-telemetrygw-h7-project.md`
-
-Đồng thời Bee/Coding agent đã sinh report publish:
-
-- `workspace/report/coding_report_2026-05-28-uart-dma-cache-invalidate.md`
-
-Report này ghi nhận:
-
-- trạng thái `COMPLETE`
-- đã publish page kiến thức
-- đã tạo output tại `apps/website/knowledge/uart-dma-rx-stale-data-due-to-missing-d-cache-invalidation-on-stm32h743/index.html`
-
-Như vậy workflow đã đi xuyên suốt từ note thô đến review và publish website.
-
-### 3.4. Dữ liệu trace và handoff
-
-Ngoài output nội dung, hệ thống còn tạo:
-
-- `workspace/report/hive_handoff_2026-05-28-uart-dma-cache-invalidate.json`
-- `workspace/report/hive_ingestion_2026-05-28-uart-dma-cache-invalidate.md`
-- thư mục `workspace/report/agent_traces/`
-
-Đây là phần quan trọng để kiểm toán luồng xử lý giữa các agent và phục vụ debug sau này.
-
-## 4. Đánh giá hiện trạng
-
-Các phần cốt lõi của runtime đã hoàn thành ở mức dùng được:
-
-- Có CLI hợp nhất cho 3 agent.
-- Có xử lý prompt/context/output tương đối đầy đủ.
-- Có engine nhiều vòng cho coding workflow.
-- Có trace để theo dõi request/response thật.
-- Đã chạy ra sản phẩm thực tế trong `workspace` và `apps/website`.
-
-Tuy nhiên vẫn còn một số điểm cần tiếp tục hoàn thiện:
-
-- Một số draft vẫn cần người dùng trả lời thêm để đạt `PASS`.
-- Một số project stack còn thiếu dữ liệu chi tiết, nên confidence chưa thể cao tuyệt đối.
-- Cần bổ sung thêm test tự động cho các hàm parse, sync draft và tool-call execution.
-- Thư mục `__pycache__` đang xuất hiện trong runtime, nên loại khỏi báo cáo/bản phát hành nếu cần giữ repo sạch.
-
-## 5. Kết luận
-
-Tính đến ngày `2026-05-28`, thư mục `agents/runtime` đã được phát triển từ mức script điều phối cơ bản thành một runtime đa agent tương đối hoàn chỉnh, có khả năng:
-
-- tiếp nhận raw note,
-- tạo draft,
-- review và yêu cầu làm rõ,
-- chuẩn hóa thành synthesis,
-- publish sang website,
-- đồng thời lưu trace và report cho toàn bộ quá trình.
-
-Đây là phần nền tảng quan trọng để vận hành quy trình tài liệu hóa tri thức kỹ thuật theo hướng bán tự động hoặc tự động trong HIVE_WEB.
+Ket qua nay la buoc dau de danh gia kien truc multi-agent cho HIVE_WEB. Buoc tiep theo can tap trung vao chuan hoa runner, bo sung test, lam ro ranh gioi tool/agent, va hoan thien co che van hanh truoc khi xem day la mot he thong agent hoan chinh.

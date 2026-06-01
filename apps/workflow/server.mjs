@@ -993,6 +993,21 @@ function summarizeExec(result) {
   return [stdout, stderr].filter(Boolean).join("\n").slice(0, 12000) || "[no output]";
 }
 
+function extractExecField(details = "", label) {
+  const pattern = new RegExp(`^${label}:\\s*(.+?)\\s*$`, "m");
+  const match = String(details || "").match(pattern);
+  return match ? match[1].trim() : "";
+}
+
+async function readReportField(reportPath, label) {
+  if (!reportPath) return "";
+  const content = await readTrackedFile(reportPath);
+  if (!content) return "";
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = content.match(new RegExp(`${escaped}:\\s*([^\\n]+)`, "i"));
+  return match ? match[1].trim().replace(/^`|`$/g, "") : "";
+}
+
 function extractPrVerdict(details = "") {
   const match = String(details).match(/^\*\*Verdict:\*\*\s*(PASS|FAIL|CLARIFY)\b/m);
   return match ? match[1] : "";
@@ -1056,8 +1071,14 @@ async function runPr(caseId, actor) {
   let verdict = agentVerdict || caseRow.pr_verdict;
   let approvalStatus = caseRow.approval_status || "pending";
   if (agentVerdict === "PASS") {
-    currentStage = "awaiting_approval";
-    approvalStatus = "ready";
+    if (caseRow.synthesis_path) {
+      currentStage = "awaiting_approval";
+      approvalStatus = "ready";
+    } else {
+      currentStage = "pr_clarify";
+      verdict = "CLARIFY";
+      approvalStatus = "pending";
+    }
   } else if (agentVerdict === "CLARIFY") {
     currentStage = "pr_clarify";
     approvalStatus = "pending";
@@ -1069,8 +1090,10 @@ async function runPr(caseId, actor) {
     current_stage: currentStage,
     pr_verdict: verdict,
     approval_status: approvalStatus,
-    synthesis_path: agentVerdict === "PASS" ? caseRow.synthesis_path : "",
-    last_error: agentVerdict ? "" : "PR verdict not found in agent response",
+    synthesis_path: currentStage === "awaiting_approval" ? caseRow.synthesis_path : "",
+    last_error: agentVerdict
+      ? (agentVerdict === "PASS" && !caseRow.synthesis_path ? "PR returned PASS but no finalized synthesis note was written" : "")
+      : "PR verdict not found in agent response",
   });
   await createEvent(caseId, actor.email, "pr_agent", details);
   return caseRow;
@@ -1465,73 +1488,12 @@ async function runHive(caseId, actor) {
   if (caseRow.pr_verdict !== "PASS") throw Object.assign(new Error("Approved note has not passed PR_Agent yet"), { status: 409 });
   if (!caseRow.synthesis_path) throw Object.assign(new Error("No approved note is available for Hive handoff"), { status: 409 });
   const synthesisAbsolute = resolve(ROOT, caseRow.synthesis_path);
-  const synthesisContent = await readFile(synthesisAbsolute, "utf8");
-  const { data, body } = parseFrontmatter(synthesisContent);
-  const title = String(data.name || firstHeading(body, basename(synthesisAbsolute, ".md")));
-  const tags = Array.isArray(data.tags) ? data.tags : [];
-  const project = String(data.project || "");
-  const chip = String(data.chip || "");
-  await ensureDir(LLM_WIKI_INGEST_DIR);
-  const llmWikiTargetAbsolute = resolve(LLM_WIKI_INGEST_DIR, basename(synthesisAbsolute));
-  await writeFile(llmWikiTargetAbsolute, synthesisContent, "utf8");
-  const llmWikiTarget = relative(ROOT, llmWikiTargetAbsolute).replaceAll("\\", "/");
-
-  let mode = "file-only";
-  let status = "pending-host-sync";
-  let rescanCalled = "not-available";
-  let registrationConfirmed = "pending";
-  try {
-    const projectEntry = await resolveLlmWikiProject();
-    if (projectEntry) {
-      await callLlmWikiApi(`/projects/${encodeURIComponent(projectEntry.id)}/sources/rescan`, { method: "POST", body: "{}" });
-      mode = "API-assisted";
-      rescanCalled = "yes";
-      try {
-        const confirmed = await confirmLlmWikiIngested({
-          llmWikiTarget,
-          title,
-          sourcePath: caseRow.synthesis_path,
-        });
-        if (confirmed) {
-          status = "registered";
-          registrationConfirmed = "yes";
-        }
-      } catch {
-        status = "pending-host-sync";
-        registrationConfirmed = "pending";
-      }
-    }
-  } catch {}
-
-  const hiveReportRelative = `workspace/report/hive_ingestion_${basename(caseRow.synthesis_path)}`;
-  const handoffRelative = `workspace/report/hive_handoff_${basename(caseRow.synthesis_path, ".md")}.json`;
-  const verification = status === "registered"
-    ? "approved note staged and llm_wiki ingestion confirmed"
-    : mode === "API-assisted"
-      ? "approved note staged and llm_wiki rescan requested"
-      : "approved note staged into llm_wiki workspace/raw/sources pending later rescan";
-  const beePublishPayload = buildBeePublishPayload({
-    sourcePath: caseRow.synthesis_path,
-    llmWikiTarget,
-    mode,
-    status,
-    verification,
-    content: synthesisContent,
-  });
-  await writeTrackedFile(hiveReportRelative, renderHiveIngestionRecord({
-    sourcePath: caseRow.synthesis_path,
-    llmWikiTarget,
-    title,
-    tags,
-    project,
-    chip,
-    mode,
-    status,
-    handoffPath: handoffRelative,
-    rescanCalled,
-    registrationConfirmed,
-  }));
-  await writeTrackedFile(handoffRelative, renderBeeHandoff(beePublishPayload));
+  const result = await runAgent("hive", synthesisAbsolute);
+  const details = summarizeExec(result);
+  const hiveReportRelative = extractExecField(details, "HIVE_REPORT") || `workspace/report/hive_ingestion_${basename(caseRow.synthesis_path)}`;
+  const handoffRelative = extractExecField(details, "HIVE_HANDOFF") || `workspace/report/hive_handoff_${basename(caseRow.synthesis_path, ".md")}.json`;
+  const llmWikiTarget = extractExecField(details, "LLM_WIKI_TARGET") || `workspace/llm_wiki/projects/hive-web/raw/sources/hive-web/${basename(caseRow.synthesis_path)}`;
+  const mode = extractExecField(details, "LLM_WIKI_MODE") || "file-only";
   caseRow = await updateCase(caseId, {
     llm_wiki_path: llmWikiTarget,
     hive_report_path: hiveReportRelative,
@@ -1540,78 +1502,30 @@ async function runHive(caseId, actor) {
     current_stage: "hive_staged",
     last_error: "",
   });
-  await createEvent(caseId, actor.email, "hive_agent", `${verification}. Target: ${llmWikiTarget}`);
+  await createEvent(caseId, actor.email, "hive_agent", details);
   return caseRow;
 }
 
 async function runBee(caseId, actor) {
   let caseRow = await getCase(caseId);
-  const { payload: publishPayload, handoffPath } = await loadBeePublishPayload(caseRow);
-  const wikiPage = await loadLlmWikiPublishedPage({
-    llmWikiTarget: caseRow.llm_wiki_path || publishPayload.llm_wiki_target || "",
-    title: publishPayload?.item?.title || "",
-    sourcePath: publishPayload?.source_path || caseRow.synthesis_path || "",
-  });
-  const normalizedPayload = {
-    ...publishPayload,
-    item: {
-      ...publishPayload.item,
-      slug: slugify(wikiPage.title),
-      title: wikiPage.title,
-      type: wikiPage.type,
-      project: wikiPage.project || publishPayload.item.project,
-      chip: wikiPage.chip || publishPayload.item.chip,
-      status: wikiPage.status || publishPayload.item.status,
-      tags: wikiPage.tags,
-      summary: wikiPage.summary,
-      body: wikiPage.body,
-      source_path: wikiPage.relativePath,
-    },
-  };
-  const publishedItem = await publishLlmWikiPageToKnowledge(wikiPage, normalizedPayload);
-  const relatedPublished = await publishMissingLinkedWikiPages(wikiPage, normalizedPayload);
-  await execFileAsync("node", [BUILD_SCRIPT], { cwd: ROOT, env: process.env, maxBuffer: 20 * 1024 * 1024 });
-  const beePagePath = `apps/website/knowledge/${publishedItem.slug}/index.html`;
-  try {
-    await writeBeeTrace({
-      handoffPath,
-      payload: normalizedPayload,
-      publishedItem,
-      beePagePath,
-    });
-  } catch (error) {
-    console.warn("Failed to write Bee trace", error);
+  if (!caseRow.synthesis_path) throw Object.assign(new Error("No approved note is available for Bee_Agent"), { status: 409 });
+  if (!caseRow.handoff_path) throw Object.assign(new Error("No Hive_Agent handoff payload is available for Bee_Agent"), { status: 409 });
+  const synthesisAbsolute = resolve(ROOT, caseRow.synthesis_path);
+  const result = await runAgent("bee_agent", synthesisAbsolute);
+  const details = summarizeExec(result);
+  const beeReportRelative = extractExecField(details, "BEE_REPORT") || `workspace/report/coding_report_${basename(caseRow.synthesis_path)}`;
+  const beePagePath = extractExecField(details, "BEE_PAGE") || await readReportField(beeReportRelative, "Auto-published page");
+  if (!beePagePath || beePagePath === "[none]") {
+    throw Object.assign(new Error("Bee_Agent did not report a published website page"), { status: 409 });
   }
-  const beeReportRelative = `workspace/report/coding_report_${basename(caseRow.synthesis_path || publishPayload.source_path || "note.md")}`;
-  const beeReportContent = [
-    "# Bee_Agent Execution Report",
-    "",
-    "## Input",
-    "",
-    `- Hive handoff payload: ${handoffPath}`,
-    `- llm_wiki page: ${wikiPage.relativePath}`,
-    `- Source note: ${publishPayload.source_path}`,
-    `- Published record slug: ${publishedItem.slug}`,
-    `- Auto-published page: ${beePagePath}`,
-    `- Related pages published: ${relatedPublished.length}`,
-    "",
-    "## Result",
-    "",
-    "- Status: COMPLETE",
-    `- Knowledge source: llm_wiki published page`,
-    `- Published: ${beePagePath}`,
-    ...relatedPublished.map((entry) => `- Published related: ${entry.slug} (${entry.source_path})`),
-    "",
-  ].join("\n");
-  await writeTrackedFile(beeReportRelative, beeReportContent);
   caseRow = await updateCase(caseId, {
-    handoff_path: handoffPath,
+    handoff_path: caseRow.handoff_path,
     bee_page_path: beePagePath,
     bee_report_path: beeReportRelative,
     current_stage: "published",
     last_error: "",
   });
-  await createEvent(caseId, actor.email, "bee_agent", `Published ${beePagePath}`);
+  await createEvent(caseId, actor.email, "bee_agent", details);
   return caseRow;
 }
 

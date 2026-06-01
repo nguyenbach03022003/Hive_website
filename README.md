@@ -1,61 +1,197 @@
 # HIVE_WEB
 
-Standalone HIVE_WEB project with:
+HIVE_WEB is a local knowledge website and workflow workspace for turning raw notes or uploaded documents into reviewed knowledge pages. It combines a static-facing website, a workflow API, MySQL state, and local agent harnesses for Doc_Agent, PR_Agent, Hive_Agent, and Bee_Agent.
 
-- public knowledge website
-- internal workflow workspace
-- Doc_Agent, PR_Agent, Hive_Agent, Bee_Agent harnesses
-- MySQL-backed auth, workflow cases, event log, and `knowledge_items`
+## What It Runs
 
-## Stack
+- Public knowledge site at `apps/website`
+- Authenticated workflow workspace at `/workspace.html`
+- Workflow API and website API proxy
+- MySQL-backed users, sessions, workflow cases, events, chat history, and knowledge items
+- Agent runtime in `agents/runtime`
+- Generated artifacts under `workspace/`
+
+## Requirements
 
 - Node.js 22+
 - MySQL 8+
-- Python 3.11+ for `agents/runtime`
+- Python 3.11+ for live agent execution
+- Optional: DeepSeek API key for live model calls
+- Optional: local `llm_wiki` runtime for automatic wiki ingestion
 
 ## Setup
 
-1. Copy `.env.example` to `.env` and set MySQL credentials.
-2. Install Node deps:
+Copy the example environment file and edit the values for your machine:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Install Node dependencies:
 
 ```powershell
 npm install
 ```
 
-3. Create schema:
+Create or update the MySQL schema:
 
 ```powershell
 npm run setup:mysql
 ```
 
-4. Optional Python deps:
+Install Python dependencies for the agent runtime:
 
 ```powershell
-cd agents\runtime
-python -m pip install -r requirements.txt
+py -m pip install -r agents\runtime\requirements.txt
 ```
 
+If you use a virtual environment, activate it first, then run the same install command with `python -m pip`.
+
+## Environment
+
+The main configuration lives in `.env`.
+
+```env
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_USER=root
+DB_PASSWORD=your_mysql_password
+DB_NAME=hive_web
+
+DEEPSEEK_API_KEY=your_deepseek_api_key
+
+PORT=8000
+WORKFLOW_PORT=8014
+WORKFLOW_SERVER_BASE=http://127.0.0.1:8014
+
+LLM_WIKI_API_BASE=http://127.0.0.1:19828/api/v1
+LLM_WIKI_API_TOKEN=hiveweb-local-token
+```
+
+`DEEPSEEK_API_KEY` is required for live agent/model features. The app can still start without it, but live question answering and live agent runs will fail until the key is configured.
+
+`LLM_WIKI_API_BASE` and `LLM_WIKI_API_TOKEN` are only needed when using the local `llm_wiki` integration. File-only staging still writes artifacts to the repo.
+
 ## Run
+
+Start the full stack:
 
 ```powershell
 node run-stack.mjs
 ```
 
+Or use the npm script:
+
+```powershell
+npm start
+```
+
+URLs:
+
 - Website: `http://127.0.0.1:8000`
-- Workflow server: `http://127.0.0.1:8014`
+- Workflow API: `http://127.0.0.1:8014`
+- Workflow UI: `http://127.0.0.1:8000/workspace.html`
+- Ask Agent UI: `http://127.0.0.1:8000/ask-agent.html`
+
+In foreground mode, keep the terminal open. Pressing `Ctrl+C` stops both servers. On Windows this can show exit code `3221225786`, which is the normal Control-C termination code.
+
+To run the stack in the background:
+
+```powershell
+node run-stack.mjs --daemon
+```
+
+Daemon logs and PID files are written under `workspace/report/`.
+
+## Individual Servers
+
+Run only the workflow server:
+
+```powershell
+npm run start:workflow
+```
+
+Run only the website server:
+
+```powershell
+npm run start:website
+```
+
+When running servers separately, keep `WORKFLOW_SERVER_BASE` aligned with the workflow port.
 
 ## Default Accounts
 
-- `operator@hiveweb.local / operator123`
-- `senior@hiveweb.local / senior123`
-- `admin@hiveweb.local / admin123`
+The workflow server seeds these local accounts on startup:
+
+- `operator@hiveweb.local` / `operator123`
+- `senior@hiveweb.local` / `senior123`
+- `admin@hiveweb.local` / `admin123`
+
+## Workflow
+
+Typical document flow:
+
+1. Upload or create a raw note in the workspace.
+2. Doc_Agent produces a private draft in `workspace/wiki/private/_draft/`.
+3. PR_Agent reviews the draft and writes review reports to `workspace/report/`.
+4. Approved synthesis is written to `workspace/wiki/synthesis/`.
+5. Hive_Agent stages content for `llm_wiki`.
+6. Bee_Agent publishes a knowledge item and generated website page.
+
+Generated website pages live under `apps/website/knowledge/`.
+
+Rebuild pages manually when needed:
+
+```powershell
+npm run build:pages
+```
+
+## Agent Runtime
+
+The workflow server calls the Python runtime in `agents/runtime`. You can also run agents manually:
+
+```powershell
+cd agents\runtime
+py runner.py
+```
+
+Examples:
+
+```powershell
+py runner.py doc workspace/raw/example.md
+py runner.py pr workspace/wiki/private/_draft/example.md
+py runner.py code workspace/wiki/synthesis/example.md --engine langgraph --max-turns 3
+```
+
+Trace files are written to `workspace/report/agent_traces/`. See `agents/runtime/README.md` for detailed runtime commands and trace inspection.
 
 ## Project Layout
 
-- `apps/website/`: public site, login page, workspace UI, generated knowledge pages
-- `apps/workflow/`: workflow API, auth, case orchestration, Bee publish flow
-- `agents/`: agent harnesses and local runners
-- `shared/`: shared runtime helpers such as MySQL access
-- `ops/`: schema and setup scripts
-- `workspace/raw/`, `workspace/wiki/`, `workspace/report/`: working artifacts
-- `workspace/llm_wiki/projects/hive-web/raw/sources/hive-web/`: Hive_Agent staging target
+- `apps/website/`: website pages, client JavaScript, static server, generated knowledge pages
+- `apps/workflow/`: workflow API, auth, uploads, case orchestration, agent calls, Bee publish flow
+- `agents/`: agent specs, prompts, templates, and runtime
+- `shared/`: shared Node helpers, including MySQL access
+- `ops/`: database schema and setup scripts
+- `workspace/raw/`: raw imported notes
+- `workspace/uploads/`: uploaded source files
+- `workspace/wiki/`: private drafts, questions, and synthesis notes
+- `workspace/report/`: reviews, handoffs, traces, daemon logs, and run reports
+- `workspace/llm_wiki/projects/hive-web/`: local `llm_wiki` project mirror and staging target
+
+## Troubleshooting
+
+If MySQL connection fails, check `.env`, confirm MySQL is running, and rerun:
+
+```powershell
+npm run setup:mysql
+```
+
+If live agents fail with missing Python packages, install runtime dependencies for the Python executable used by the workflow server:
+
+```powershell
+py -m pip install -r agents\runtime\requirements.txt
+```
+
+If live model calls fail, confirm `DEEPSEEK_API_KEY` is present in `.env`.
+
+If `llm_wiki` readiness checks fail, confirm the local runtime is running, the `hive-web` project is registered, and `LLM_WIKI_API_BASE` points to the correct local API.

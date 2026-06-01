@@ -15,6 +15,7 @@ from runner import (
     format_repo_relative_or_absolute,
     run_coding_agent,
     run_doc_agent,
+    run_hive_agent,
     run_pr_agent,
     save_text,
 )
@@ -259,7 +260,7 @@ class TracingClient(BaseClient):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Trace HIVE_WEB agent request/response payloads")
-    parser.add_argument("agent", nargs="?", choices=["doc", "pr", "code", "coding_agent", "bee_agent"], help="Agent to run")
+    parser.add_argument("agent", nargs="?", choices=["doc", "pr", "hive", "hive_agent", "code", "coding_agent", "bee_agent"], help="Agent to run")
     parser.add_argument("file", nargs="?", help="Path to the file to process")
     parser.add_argument("--mode", choices=["live", "fixture"], default="live", help="Execution mode")
     parser.add_argument("--response-file", help="Fixture response file when --mode fixture is selected")
@@ -482,7 +483,7 @@ def _launch_legacy_trace_gui(trace_dir: Path, poll_interval: float) -> int:
     search_entry.grid(row=0, column=1, padx=(6, 12), sticky="ew")
 
     ttk.Label(toolbar, text="Agent").grid(row=0, column=2, sticky="w")
-    agent_combo = ttk.Combobox(toolbar, textvariable=agent_var, values=("All", "doc", "pr", "code", "coding_agent", "bee_agent"), state="readonly", width=16)
+    agent_combo = ttk.Combobox(toolbar, textvariable=agent_var, values=("All", "doc", "pr", "hive", "hive_agent", "code", "coding_agent", "bee_agent"), state="readonly", width=16)
     agent_combo.grid(row=0, column=3, padx=(6, 12), sticky="w")
 
     ttk.Label(toolbar, text="Scope").grid(row=0, column=4, sticky="w")
@@ -1064,6 +1065,13 @@ def main() -> int:
         )
     elif args.agent == "pr":
         run_pr_agent(
+            target_file,
+            client=trace_client,
+            config=config,
+            write_output=not args.no_write,
+        )
+    elif args.agent in {"hive", "hive_agent"}:
+        run_hive_agent(
             target_file,
             client=trace_client,
             config=config,
