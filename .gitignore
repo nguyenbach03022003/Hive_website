@@ -1,8 +1,19 @@
 node_modules/
 
+.venv/
+venv/
+env/
+
 .env
 .env.local
 .env.*.local
+
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 *.log
 npm-debug.log*
@@ -20,3 +31,26 @@ coverage/
 .temp/
 tmp/
 temp/
+
+# Local workflow/runtime data
+workspace/**
+!workspace/
+!workspace/raw/
+!workspace/raw/.gitkeep
+!workspace/report/
+!workspace/report/.gitkeep
+!workspace/report/agent_traces/
+!workspace/report/agent_traces/.gitkeep
+!workspace/wiki/
+!workspace/wiki/private/
+!workspace/wiki/private/_draft/
+!workspace/wiki/private/_draft/.gitkeep
+!workspace/wiki/private/question_draft/
+!workspace/wiki/private/question_draft/.gitkeep
+!workspace/wiki/synthesis/
+!workspace/wiki/synthesis/.gitkeep
+
+# Generated website knowledge pages
+apps/website/knowledge/**
+!apps/website/knowledge/
+!apps/website/knowledge/.gitkeep
