@@ -6,6 +6,8 @@ HIVE_WEB is a local knowledge website and workflow workspace for turning raw not
 
 - Public knowledge site at `apps/website`
 - Authenticated workflow workspace at `/workspace.html`
+- Login UI at `/login.html`
+- Ask Agent UI at `/ask-agent.html`
 - Workflow API and website API proxy
 - MySQL-backed users, sessions, workflow cases, events, chat history, and knowledge items
 - Agent runtime in `agents/runtime`
@@ -57,22 +59,28 @@ DB_PORT=3306
 DB_USER=root
 DB_PASSWORD=your_mysql_password
 DB_NAME=hive_web
+DB_POOL_SIZE=10
 
-DEEPSEEK_API_KEY=your_deepseek_api_key
-
+WEB_PORT=8000
 PORT=8000
 WORKFLOW_PORT=8014
 WORKFLOW_SERVER_BASE=http://127.0.0.1:8014
+CORS_ORIGIN=http://127.0.0.1:8000
 
 AI_PROVIDER=deepseek
 ASK_AGENT_PROVIDER=deepseek
 RUNTIME_AGENT_PROVIDER=deepseek
+DEEPSEEK_API_BASE=https://api.deepseek.com
+DEEPSEEK_API_KEY=your_deepseek_api_key
+SEARCH_AGENT_MODEL=deepseek-v4-flash
 
 CODEX_CLI_COMMAND=codex
 CODEX_CLI_MODEL=
 CODEX_CLI_REASONING_EFFORT=medium
 CLAUDE_CLI_COMMAND=claude
 CLAUDE_CLI_MODEL=
+CLI_TIMEOUT_MS=300000
+STARTUP_PROBE_TIMEOUT_MS=15000
 
 LLM_WIKI_API_BASE=http://127.0.0.1:19828/api/v1
 LLM_WIKI_API_TOKEN=mindhive-local-token
@@ -81,6 +89,8 @@ LLM_WIKI_API_TOKEN=mindhive-local-token
 `DEEPSEEK_API_KEY` is required for live agent/model features. The app can still start without it, but live question answering and live agent runs will fail until the key is configured.
 
 Set `AI_PROVIDER` to `deepseek`, `codex_cli`, or `claude_cli` to choose the default model backend for the server. Use `ASK_AGENT_PROVIDER` or `RUNTIME_AGENT_PROVIDER` only when you want the Ask Agent and the Python workflow agents to use different backends.
+
+`SEARCH_AGENT_MODEL` controls the DeepSeek model used by Ask Agent search/chat calls. `WEB_PORT`, `WORKFLOW_PORT`, `WORKFLOW_SERVER_BASE`, and `CORS_ORIGIN` should stay aligned when changing local ports.
 
 When using `codex_cli` or `claude_cli`, install and authenticate that CLI on the server machine first. `CODEX_CLI_MODEL` and `CLAUDE_CLI_MODEL` are optional overrides; if left blank the CLI default model is used. `CODEX_CLI_REASONING_EFFORT` is passed explicitly to `codex exec` as `reasoning.effort`.
 
@@ -104,6 +114,7 @@ URLs:
 
 - Website: `http://127.0.0.1:8000`
 - Workflow API: `http://127.0.0.1:8014`
+- Login UI: `http://127.0.0.1:8000/login.html`
 - Workflow UI: `http://127.0.0.1:8000/workspace.html`
 - Ask Agent UI: `http://127.0.0.1:8000/ask-agent.html`
 
@@ -154,6 +165,8 @@ Typical document flow:
 
 Generated website pages live under `apps/website/knowledge/`.
 
+See `docs/agent-workflow.md` for the compact workflow reference.
+
 Rebuild pages manually when needed:
 
 ```powershell
@@ -178,6 +191,20 @@ py runner.py code workspace/wiki/synthesis/example.md --engine langgraph --max-t
 ```
 
 Trace files are written to `workspace/report/agent_traces/`. See `agents/runtime/README.md` for detailed runtime commands and trace inspection.
+
+Trace a single run without going through the website:
+
+```powershell
+py trace_agent.py doc workspace/raw/example.md
+py trace_agent.py pr workspace/wiki/private/_draft/example.md
+py trace_agent.py code workspace/wiki/synthesis/example.md --engine langgraph --max-turns 3
+```
+
+Watch website-triggered runs:
+
+```powershell
+py trace_agent.py --watch
+```
 
 ## Project Layout
 
