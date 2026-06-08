@@ -167,6 +167,8 @@ Generated website pages live under `apps/website/knowledge/`.
 
 See `docs/agent-workflow.md` for the compact workflow reference.
 
+Detailed project documentation is available in `docs/index.md`, including architecture, protocols/APIs, data storage, agent workflow details, and operations guidance.
+
 Rebuild pages manually when needed:
 
 ```powershell
