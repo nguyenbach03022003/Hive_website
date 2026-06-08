@@ -5,7 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>HIVE_WEB | Sign in</title>
   <meta name="description" content="Operator sign-in page for the HIVE_WEB knowledge workspace.">
+  <meta name="theme-color" content="#f8f9fa">
+  <script>
+    try {
+      const savedTheme = localStorage.getItem("hive-web-theme");
+      const theme = savedTheme || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.dataset.theme = theme;
+    } catch {}
+  </script>
   <link rel="stylesheet" href="styles.css">
+  <script src="theme.js" defer></script>
 </head>
 <body class="auth-body auth-page">
   <header class="topbar">
@@ -162,13 +171,6 @@
         alert(error.message);
       }
     });
-
-    document.querySelector("[data-theme-toggle]")?.addEventListener("click", () => {
-      const root = document.documentElement;
-      const nextTheme = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-      root.setAttribute("data-theme", nextTheme);
-    });
-
     fetch("/api/auth/session")
       .then((response) => response.json())
       .then((payload) => {

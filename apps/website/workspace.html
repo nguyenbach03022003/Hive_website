@@ -5,7 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>HIVE_WEB | Workflow Workspace</title>
   <meta name="description" content="Internal workflow workspace for Doc_Agent, PR_Agent, Hive_Agent, and Bee_Agent.">
+  <meta name="theme-color" content="#f8f9fa">
+  <script>
+    try {
+      const savedTheme = localStorage.getItem("hive-web-theme");
+      const theme = savedTheme || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.dataset.theme = theme;
+    } catch {}
+  </script>
   <link rel="stylesheet" href="/styles.css">
+  <script src="/theme.js" defer></script>
 </head>
 <body class="auth-body workflow-body">
   <header class="topbar">

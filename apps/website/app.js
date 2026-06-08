@@ -43,17 +43,6 @@ async function api(path, options = {}) {
   return response.json();
 }
 
-function setupTheme() {
-  const savedTheme = localStorage.getItem("hive-web-theme");
-  if (savedTheme) document.documentElement.dataset.theme = savedTheme;
-
-  document.querySelector("[data-theme-toggle]")?.addEventListener("click", () => {
-    const nextTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = nextTheme;
-    localStorage.setItem("hive-web-theme", nextTheme);
-  });
-}
-
 function escapeHtml(value = "") {
   return String(value)
     .replaceAll("&", "&amp;")
@@ -378,7 +367,6 @@ function revealNow(root) {
   root.querySelectorAll(".fade-up").forEach((item) => requestAnimationFrame(() => item.classList.add("is-visible")));
 }
 
-setupTheme();
 setupFilters();
 setupSearch();
 setupNavState();

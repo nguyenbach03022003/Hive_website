@@ -5,7 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>HIVE_WEB | Ask Agent</title>
   <meta name="description" content="Persistent Ask Agent workspace with chat history grouped by signed-in user and session.">
+  <meta name="theme-color" content="#f8f9fa">
+  <script>
+    try {
+      const savedTheme = localStorage.getItem("hive-web-theme");
+      const theme = savedTheme || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.dataset.theme = theme;
+    } catch {}
+  </script>
   <link rel="stylesheet" href="styles.css">
+  <script src="theme.js" defer></script>
 </head>
 <body class="agent-body">
   <header class="topbar">

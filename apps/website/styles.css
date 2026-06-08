@@ -2566,6 +2566,35 @@ kbd {
   background: var(--bg-elev);
 }
 
+.theme-toggle::before {
+  content: attr(data-theme-label);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+[data-theme="dark"] .theme-toggle::before {
+  content: attr(data-theme-label);
+}
+
+[data-theme="dark"] .button-soft,
+[data-theme="dark"] .button-ghost,
+[data-theme="dark"] .btn--muted,
+[data-theme="dark"] .page-chip,
+[data-theme="dark"] input,
+[data-theme="dark"] select,
+[data-theme="dark"] textarea {
+  background: var(--bg-elev);
+}
+
+[data-theme="dark"] .spotlight-card {
+  border-top-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+[data-theme="dark"] .search-modal {
+  background: rgba(0, 0, 0, 0.56);
+}
+
 .wiki-home {
   display: grid;
   grid-template-columns: 176px minmax(0, 1fr);

@@ -42,16 +42,6 @@ function escapeHtml(value = "") {
     .replaceAll("'", "&#039;");
 }
 
-function setupTheme() {
-  const savedTheme = localStorage.getItem("hive-web-theme");
-  if (savedTheme) document.documentElement.dataset.theme = savedTheme;
-  document.querySelector("[data-theme-toggle]")?.addEventListener("click", () => {
-    const nextTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = nextTheme;
-    localStorage.setItem("hive-web-theme", nextTheme);
-  });
-}
-
 function canApprove() {
   return ["senior", "admin"].includes(state.user?.role);
 }
@@ -637,7 +627,6 @@ async function logout() {
 }
 
 async function init() {
-  setupTheme();
   const session = await api("/api/auth/session");
   if (!session.user) {
     window.location.href = "/login.html";

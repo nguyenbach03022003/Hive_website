@@ -437,8 +437,16 @@ function renderPage(item, items) {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(displayTitle)} | HIVE_WEB</title>
   <meta name="description" content="${escapeHtml(displaySummary)}">
-  <meta name="theme-color" content="#bb4f35">
+  <meta name="theme-color" content="#f8f9fa">
+  <script>
+    try {
+      const savedTheme = localStorage.getItem("hive-web-theme");
+      const theme = savedTheme || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.dataset.theme = theme;
+    } catch {}
+  </script>
   <link rel="stylesheet" href="/styles.css">
+  <script src="/theme.js" defer></script>
 </head>
 <body data-knowledge="${escapeHtml(item.slug)}">
   <div class="reading-progress"><div class="reading-progress__bar"></div></div>
@@ -550,13 +558,6 @@ function renderPage(item, items) {
   </footer>
   <button class="fab" title="Back to top" aria-label="Back to top">&#8593;</button>
   <script>
-    const savedTheme = localStorage.getItem("hive-web-theme");
-    if (savedTheme) document.documentElement.dataset.theme = savedTheme;
-    document.querySelector("[data-theme-toggle]")?.addEventListener("click", () => {
-      const nextTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-      document.documentElement.dataset.theme = nextTheme;
-      localStorage.setItem("hive-web-theme", nextTheme);
-    });
     const progress = document.querySelector(".reading-progress__bar");
     const updateProgress = () => {
       const max = document.documentElement.scrollHeight - innerHeight;
