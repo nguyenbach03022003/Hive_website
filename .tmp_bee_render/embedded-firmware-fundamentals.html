@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Embedded Firmware Fundamentals | HIVE_WEB</title>
+  <meta name="description" content="A cross-project concept document defining the core responsibilities of embedded firmware: startup sequence ownership, driver boundary rules, hardware abstraction layer tradeoffs, state machine control patterns, and severity-based error clas">
+  <meta name="theme-color" content="#f8f9fa">
+  <script>
+    try {
+      const savedTheme = localStorage.getItem("hive-web-theme");
+      const theme = savedTheme || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.dataset.theme = theme;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/theme.js" defer></script>
+</head>
+<body data-knowledge="embedded-firmware-fundamentals">
+  <div class="reading-progress"><div class="reading-progress__bar"></div></div>
+  <header class="topbar">
+    <a class="brand" href="/#top" aria-label="HIVE_WEB Knowledge Base">
+      <span class="brand-mark">HW</span>
+      <span>HIVE_WEB</span>
+    </a>
+    <nav class="nav" aria-label="Primary navigation">
+      <a href="/#library">Library</a>
+      <a href="/#database">Structure</a>
+      <a href="/#synthesis">Collections</a>
+    </nav>
+    <div class="actions">
+      <a class="button button-soft" href="/login.html">Sign in</a>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    </div>
+  </header>
+  <div class="wiki">
+    <aside class="wiki__left">
+      <div class="sidenav__group">
+        <div class="sidenav__heading">Knowledge Library</div>
+        <ul class="sidenav__list">
+          <li><a href="/knowledge/communication-protocols-overview/">01 | Communication Protocols Overview</a></li><li><a href="/knowledge/dma-design-guidelines/">02 | DMA Design Guidelines</a></li><li><a href="/knowledge/embedded-decomposition-principles/">03 | Embedded Decomposition Principles</a></li><li><a href="/knowledge/embedded-design-tradeoffs/">04 | Embedded Design Tradeoffs</a></li><li><a href="/knowledge/embedded-firmware-fundamentals/" class="is-active">05 | Embedded Firmware Fundamentals</a></li><li><a href="/knowledge/embedded-state-machine-design/">06 | Embedded State Machine Design</a></li><li><a href="/knowledge/embedded-system-architecture/">07 | Embedded System Architecture</a></li><li><a href="/knowledge/embedded-system-architecture-overview/">08 | Embedded System Architecture Overview</a></li><li><a href="/knowledge/embedded-systems-overview/">09 | Embedded Systems Overview</a></li><li><a href="/knowledge/firmware-error-classification/">10 | Firmware Error Classification</a></li><li><a href="/knowledge/firmware-layering/">11 | Firmware Layering</a></li><li><a href="/knowledge/firmware-startup-sequence/">12 | Firmware Startup Sequence</a></li><li><a href="/knowledge/flash-memory-architecture/">13 | Flash Memory Architecture</a></li><li><a href="/knowledge/hardware-abstraction-layer/">14 | Hardware Abstraction Layer</a></li><li><a href="/knowledge/interrupt-driven-design/">15 | Interrupt-Driven Design</a></li><li><a href="/knowledge/log/">16 | log</a></li><li><a href="/knowledge/mcu-vs-mpu-selection-framework/">17 | MCU vs MPU Selection Framework</a></li><li><a href="/knowledge/memory-technologies-for-embedded/">18 | Memory Technologies for Embedded</a></li><li><a href="/knowledge/microcontroller-architecture-and-memory-fundamentals/">19 | Microcontroller Architecture and Memory Fundamentals</a></li><li><a href="/knowledge/nvm-design-patterns/">20 | NVM Design Patterns</a></li><li><a href="/knowledge/peripheral-driver-boundary/">21 | Peripheral Driver Boundary</a></li><li><a href="/knowledge/real-time-systems/">22 | Real-Time Systems</a></li><li><a href="/knowledge/super-loop-architecture/">23 | Super Loop Architecture</a></li><li><a href="/knowledge/wiki-index/">24 | Wiki Index</a></li><li><a href="/knowledge/wiki-overview/">25 | Wiki Overview</a></li>
+        </ul>
+      </div>
+      <div class="sidenav__group">
+        <div class="sidenav__heading">Database</div>
+        <ul class="sidenav__list">
+          <li><a href="/#database">Schema</a></li>
+          <li><a href="/#synthesis">Collections</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <main class="wiki__main">
+      <header class="wiki__head">
+        <nav class="wiki__crumbs">
+          <a href="/">HIVE_WEB</a>
+          <span class="sep">></span>
+          <a href="/#library">Knowledge</a>
+          <span class="sep">></span>
+          <span>05</span>
+        </nav>
+        <h1 class="wiki__title">Embedded Firmware Fundamentals</h1>
+        <p class="wiki__subtitle">A cross-project concept document defining the core responsibilities of embedded firmware: startup sequence ownership, driver boundary rules, hardware abstraction layer tradeoffs, state machine control patterns, and severity-based error clas</p>
+        <div class="wiki__meta">
+          <span>Status: <strong>review</strong></span>
+          <span><strong>209</strong> words</span>
+          
+          
+          <span>Updated: <strong>Jun 08, 2026, 07:00:00</strong></span>
+        </div>
+        <div class="wiki__actions">
+          <a class="btn btn--primary" href="/#library">All Knowledge</a>
+          <span class="btn btn--muted">workspace/llm_wiki/projects/hive-web/wiki/sources/2026-06-08-04-firmware.md</span>
+        </div>
+      </header>
+
+      <aside class="exec-summary">
+        <div class="exec-summary__label">Synthesis summary</div>
+        <p>A cross-project concept document defining the core responsibilities of embedded firmware: startup sequence ownership, driver boundary rules, hardware abstraction layer tradeoffs, state machine control patterns, and severity-based error clas</p>
+        <div class="tags"><span>source</span><span>embedded</span><span>firmware</span><span>startup</span><span>drivers</span><span>state-machines</span><span>error-handling</span></div>
+      </aside>
+
+      <aside class="exec-summary">
+        <div class="exec-summary__label">Technical context</div>
+        <div class="wiki__meta">
+          
+          
+          <span><strong>Status</strong> | review</span>
+          <span><strong>Source</strong> | workspace/llm_wiki/projects/hive-web/wiki/sources/2026-06-08-04-firmware.md</span>
+        </div>
+        
+          <div class="exec-summary__label" style="margin-top:14px;">Key sections</div>
+          <div class="tags"><a class="btn btn--muted" href="#key-claims">Key Claims</a><a class="btn btn--muted" href="#connections">Connections</a></div>
+        
+      </aside>
+
+      <article class="prose">
+        <h1>Embedded Firmware Fundamentals</h1><p>A cross-project concept document defining the core responsibilities of embedded firmware: startup sequence ownership, driver boundary rules, hardware abstraction layer tradeoffs, state machine control patterns, and severity-based error classification.</p><h2 id="key-claims">Key Claims</h2><ul><li>Firmware owns reset-time memory correctness, timing baselines, interrupt behavior, and the rules preventing product logic from leaking into drivers.</li><li>The startup sequence (vector table, stack, memory init, clock ordering) is a critical, often-underdocumented phase.</li><li>Driver boundaries must be explicit: drivers own register config, state changes, I/O primitives, and error reporting, but not product policy.</li><li>HAL improves portability but can hide register-level timing and inflate latency in fast paths.</li><li>State machines provide explicit ownership of peripherals, guarded transitions, and entry/exit actions.</li><li>Error handling should scale by severity: retry transient faults, safe defaults for config faults, isolate hardware faults, controlled reset for critical failures.</li></ul><h2 id="connections">Connections</h2><ul><li>Strengthens <a class="wikilink" href="/knowledge/firmware-layering/">firmware-layering</a> with concrete startup sequence details and driver boundary rules.</li><li>Extends <a class="wikilink" href="/knowledge/hardware-abstraction-layer/">hardware-abstraction-layer</a> with explicit tradeoff discussion (portability vs. timing visibility/latency).</li><li>Reinforces <a class="wikilink" href="/knowledge/interrupt-driven-design/">interrupt-driven-design</a> ISR latency constraints and callback boundedness.</li><li>Adds specific guidance on driver vs. product logic separation to <a class="wikilink" href="/knowledge/embedded-decomposition-principles/">embedded-decomposition-principles</a>.</li><li>Startup memory initialization (<code>.data</code>/<code>.bss</code>) connects to <a class="wikilink" href="/knowledge/nvm-design-patterns/">nvm-design-patterns</a>.</li><li>Timing constraints on startup and ISR latency connect to <a class="wikilink" href="/knowledge/real-time-systems/">real-time-systems</a>.</li></ul>
+      </article>
+
+      
+        <section class="exec-summary">
+          <div class="exec-summary__label">Related knowledge</div>
+          <div class="board-items">
+            
+              <a class="board-item" href="/knowledge/embedded-decomposition-principles/">
+                <strong>Embedded Decomposition Principles</strong>
+                <span>concept</span>
+              </a>
+            
+              <a class="board-item" href="/knowledge/firmware-layering/">
+                <strong>Firmware Layering</strong>
+                <span>concept</span>
+              </a>
+            
+              <a class="board-item" href="/knowledge/hardware-abstraction-layer/">
+                <strong>Hardware Abstraction Layer</strong>
+                <span>concept</span>
+              </a>
+            
+              <a class="board-item" href="/knowledge/interrupt-driven-design/">
+                <strong>Interrupt-Driven Design</strong>
+                <span>concept</span>
+              </a>
+            
+              <a class="board-item" href="/knowledge/nvm-design-patterns/">
+                <strong>NVM Design Patterns</strong>
+                <span>concept</span>
+              </a>
+            
+              <a class="board-item" href="/knowledge/real-time-systems/">
+                <strong>Real-Time Systems</strong>
+                <span>concept</span>
+              </a>
+            
+          </div>
+        </section>
+      
+    </main>
+
+    <aside class="wiki__right">
+      <div class="toc">
+        <div class="toc__heading">On this page</div>
+        <a class="toc__link" href="#key-claims">Key Claims</a><a class="toc__link" href="#connections">Connections</a>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="footer">
+    <a href="/#library">&#8592; All knowledge</a>
+  </footer>
+  <button class="fab" title="Back to top" aria-label="Back to top">&#8593;</button>
+  <script>
+    const progress = document.querySelector(".reading-progress__bar");
+    const updateProgress = () => {
+      const max = document.documentElement.scrollHeight - innerHeight;
+      progress.style.width = max > 0 ? Math.min(100, scrollY / max * 100) + "%" : "0%";
+    };
+    addEventListener("scroll", updateProgress, { passive: true });
+    updateProgress();
+    document.querySelector(".fab")?.addEventListener("click", () => scrollTo({ top: 0, behavior: "smooth" }));
+  </script>
+</body>
+</html>

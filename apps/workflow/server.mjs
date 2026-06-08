@@ -2,6 +2,7 @@ import "dotenv/config";
 import { createServer } from "node:http";
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readFile, writeFile, mkdir, access, readdir } from "node:fs/promises";
 import { resolve, relative, dirname, basename } from "node:path";
 import Busboy from "busboy";
@@ -27,12 +28,57 @@ const LLM_WIKI_API_BASE = process.env.LLM_WIKI_API_BASE || "http://127.0.0.1:198
 const LLM_WIKI_API_TOKEN = process.env.LLM_WIKI_API_TOKEN || "";
 const DEEPSEEK_API_BASE = (process.env.DEEPSEEK_API_BASE || "https://api.deepseek.com").replace(/\/$/, "");
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY || "";
+const DEFAULT_AI_PROVIDER = process.env.AI_PROVIDER || "deepseek";
 const SEARCH_AGENT_MODEL = process.env.SEARCH_AGENT_MODEL || "deepseek-v4-flash";
+const CODEX_CLI_COMMAND = process.env.CODEX_CLI_COMMAND || "codex";
+const CODEX_CLI_MODEL = process.env.CODEX_CLI_MODEL || "";
+const CODEX_CLI_REASONING_EFFORT = process.env.CODEX_CLI_REASONING_EFFORT || "medium";
+const CLAUDE_CLI_COMMAND = process.env.CLAUDE_CLI_COMMAND || "claude";
+const CLAUDE_CLI_MODEL = process.env.CLAUDE_CLI_MODEL || "";
+const CLI_TIMEOUT_MS = Math.max(1_000, Number(process.env.CLI_TIMEOUT_MS || 300_000));
+const STARTUP_PROBE_TIMEOUT_MS = Math.max(1_000, Number(process.env.STARTUP_PROBE_TIMEOUT_MS || 15_000));
 const PORT = Number(process.env.PORT || 8014);
 const SESSION_COOKIE = "hive_web_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const backgroundPublishRuns = new Map();
 let llmWikiHealthCache = null;
+
+function normalizeProvider(value) {
+  const normalized = String(value || "deepseek").trim().toLowerCase();
+  if (["codex", "codexcli", "codex_cli"].includes(normalized)) return "codex_cli";
+  if (["claude", "claudecli", "claude_cli"].includes(normalized)) return "claude_cli";
+  return "deepseek";
+}
+
+const ASK_AGENT_PROVIDER = normalizeProvider(process.env.ASK_AGENT_PROVIDER || DEFAULT_AI_PROVIDER);
+const RUNTIME_AGENT_PROVIDER = normalizeProvider(process.env.RUNTIME_AGENT_PROVIDER || DEFAULT_AI_PROVIDER);
+
+function askAgentModelLabel() {
+  if (ASK_AGENT_PROVIDER === "codex_cli") return CODEX_CLI_MODEL || "codex_cli";
+  if (ASK_AGENT_PROVIDER === "claude_cli") return CLAUDE_CLI_MODEL || "claude_cli";
+  return SEARCH_AGENT_MODEL;
+}
+
+function quoteWindowsCmdArg(value) {
+  const text = String(value);
+  if (!text) return "\"\"";
+  return `"${text.replace(/(\\*)"/g, "$1$1\\\"").replace(/(\\+)$/g, "$1$1")}"`;
+}
+
+function prepareCliSpawn(command, args) {
+  if (process.platform !== "win32" || !/\.(cmd|bat)$/i.test(command)) {
+    return { command, args, windowsVerbatimArguments: false };
+  }
+
+  const codexNpmScript = resolve(dirname(command), "node_modules", "@openai", "codex", "bin", "codex.js");
+  if (/^codex\.(cmd|bat)$/i.test(basename(command)) && existsSync(codexNpmScript)) {
+    return { command: process.execPath, args: [codexNpmScript, ...args], windowsVerbatimArguments: false };
+  }
+
+  const comspec = process.env.ComSpec || "cmd.exe";
+  const commandLine = `"${[command, ...args].map(quoteWindowsCmdArg).join(" ")}"`;
+  return { command: comspec, args: ["/d", "/c", commandLine], windowsVerbatimArguments: true };
+}
 
 
 function nowIso() {
@@ -905,7 +951,7 @@ function askAgentTraceBase(trace, timestamp) {
     target_file: trace?.targetFile || "",
     mode: "live",
     engine: "workflow_server",
-    model: SEARCH_AGENT_MODEL,
+    model: askAgentModelLabel(),
     temperature: 0.1,
     session_id: trace?.sessionId || undefined,
     user_email: trace?.userEmail || undefined,
@@ -1001,6 +1047,35 @@ function sourceForAnswer(source, sourceIndex) {
     summary: source.summary,
     excerpt: source.excerpt,
   };
+}
+
+function buildAskAgentCliContext(sources = []) {
+  if (!sources.length) {
+    return "No supporting knowledge pages were found in llm_wiki. If the answer cannot be derived safely, say the knowledge base does not contain enough information.";
+  }
+  return sources.map((source, index) => [
+    `SOURCE ${index + 1}`,
+    `title: ${source.title || ""}`,
+    `path: ${source.source_path || ""}`,
+    `type: ${source.type || ""}`,
+    `project: ${source.project || ""}`,
+    `chip: ${source.chip || ""}`,
+    `status: ${source.status || ""}`,
+    `summary: ${source.summary || ""}`,
+    `excerpt: ${source.body_excerpt || source.excerpt || ""}`,
+  ].join("\n")).join("\n\n");
+}
+
+function buildAskAgentCliUserPrompt({ question, conversationBlock, sources }) {
+  return [
+    conversationBlock ? `Recent conversation:\n${conversationBlock}` : "",
+    `Question:\n${question}`,
+    "Grounding context from llm_wiki:",
+    buildAskAgentCliContext(sources),
+    "Answer only from the grounding context above.",
+    "If the context is insufficient, say the knowledge base does not contain enough information.",
+    "When citing evidence, use inline references like [1] or [2].",
+  ].filter(Boolean).join("\n\n");
 }
 
 async function readLlmWikiPageByToolPath(pathValue) {
@@ -1165,6 +1240,238 @@ async function callAskAgentModel({ trace, callIndex, messages, tools, toolChoice
     raw_response: payload,
   });
   return { payload, message };
+}
+
+async function runCliTextModel({ provider, systemPrompt, userPrompt, timeoutMs = CLI_TIMEOUT_MS }) {
+  const normalizedProvider = normalizeProvider(provider);
+  const args = [];
+  let command = "";
+
+  if (normalizedProvider === "codex_cli") {
+    command = CODEX_CLI_COMMAND;
+    args.push("exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--cd", ROOT);
+    if (CODEX_CLI_MODEL) args.push("--model", CODEX_CLI_MODEL);
+    if (CODEX_CLI_REASONING_EFFORT) args.push("--config", `reasoning.effort="${CODEX_CLI_REASONING_EFFORT}"`);
+    args.push("-");
+  } else if (normalizedProvider === "claude_cli") {
+    command = CLAUDE_CLI_COMMAND;
+    args.push("-p", "--output-format", "text", "--permission-mode", "bypassPermissions");
+    if (CLAUDE_CLI_MODEL) args.push("--model", CLAUDE_CLI_MODEL);
+    args.push("--system-prompt", systemPrompt);
+  } else {
+    throw new Error(`Unsupported CLI provider: ${provider}`);
+  }
+
+  return await new Promise((resolvePromise, rejectPromise) => {
+    const spawnSpec = prepareCliSpawn(command, args);
+    const child = spawn(spawnSpec.command, spawnSpec.args, {
+      cwd: ROOT,
+      env: process.env,
+      shell: false,
+      windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
+
+    child.stdout?.on("data", (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      rejectPromise(error);
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      if (signal) {
+        const error = new Error(`${command} exited with signal ${signal}${stderr.trim() ? `: ${stderr.trim()}` : ""}`);
+        error.code = code;
+        error.signal = signal;
+        error.stderr = stderr;
+        error.stdout = stdout;
+        rejectPromise(error);
+        return;
+      }
+      if (code === 0) {
+        resolvePromise(stdout.trim());
+        return;
+      }
+      const error = new Error(`${command} exited with code ${code}${stderr.trim() ? `: ${stderr.trim()}` : ""}`);
+      error.code = code;
+      error.signal = signal;
+      error.stderr = stderr;
+      error.stdout = stdout;
+      rejectPromise(error);
+    });
+
+    const prompt = normalizedProvider === "codex_cli"
+      ? `${systemPrompt}\n\n${userPrompt}`
+      : userPrompt;
+    child.stdin?.end(prompt);
+  });
+}
+
+async function probeMySqlConnection() {
+  const startedAt = Date.now();
+  await one("select 1 as ok");
+  return {
+    name: "mysql",
+    ok: true,
+    duration_ms: Date.now() - startedAt,
+    detail: process.env.DB_NAME || "hive_web",
+  };
+}
+
+async function probeDeepSeekConnection() {
+  const startedAt = Date.now();
+  if (!DEEPSEEK_API_KEY) {
+    return {
+      name: "deepseek",
+      ok: false,
+      duration_ms: Date.now() - startedAt,
+      detail: "DEEPSEEK_API_KEY is not configured",
+    };
+  }
+  const response = await fetch(`${DEEPSEEK_API_BASE}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${DEEPSEEK_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: SEARCH_AGENT_MODEL,
+      temperature: 0,
+      max_tokens: 1,
+      messages: [{ role: "user", content: "Reply with OK." }],
+    }),
+    signal: AbortSignal.timeout(STARTUP_PROBE_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    return {
+      name: "deepseek",
+      ok: false,
+      duration_ms: Date.now() - startedAt,
+      detail: `HTTP ${response.status}${text ? ` ${text.slice(0, 160)}` : ""}`,
+    };
+  }
+  return {
+    name: "deepseek",
+    ok: true,
+    duration_ms: Date.now() - startedAt,
+    detail: SEARCH_AGENT_MODEL,
+  };
+}
+
+async function probeCliConnection(provider) {
+  const startedAt = Date.now();
+  try {
+    const output = await runCliTextModel({
+      provider,
+      systemPrompt: "Reply with exactly OK.",
+      userPrompt: "Reply with exactly OK.",
+      timeoutMs: STARTUP_PROBE_TIMEOUT_MS,
+    });
+    return {
+      name: provider,
+      ok: /^ok\b/i.test(String(output || "").trim()),
+      duration_ms: Date.now() - startedAt,
+      detail: String(output || "").trim().slice(0, 120) || "empty response",
+    };
+  } catch (error) {
+    return {
+      name: provider,
+      ok: false,
+      duration_ms: Date.now() - startedAt,
+      detail: error.message || "CLI probe failed",
+    };
+  }
+}
+
+async function runStartupProbes() {
+  const probes = [];
+  try {
+    probes.push(await probeMySqlConnection());
+  } catch (error) {
+    probes.push({
+      name: "mysql",
+      ok: false,
+      duration_ms: 0,
+      detail: error.message || "connection failed",
+    });
+  }
+
+  const providerTargets = [
+    { label: "ask_agent", provider: ASK_AGENT_PROVIDER },
+    { label: "runtime_agent", provider: RUNTIME_AGENT_PROVIDER },
+  ];
+  const seenProviders = new Set();
+  for (const target of providerTargets) {
+    const cacheKey = `${target.label}:${target.provider}`;
+    if (seenProviders.has(cacheKey)) continue;
+    seenProviders.add(cacheKey);
+    let result;
+    if (target.provider === "deepseek") {
+      result = await probeDeepSeekConnection();
+    } else {
+      result = await probeCliConnection(target.provider);
+    }
+    probes.push({
+      ...result,
+      name: `${target.label}/${result.name}`,
+    });
+  }
+
+  console.log("[startup] connection checks");
+  for (const probe of probes) {
+    console.log(`[startup] ${probe.name}: ${probe.ok ? "OK" : "FAIL"} (${probe.duration_ms}ms)${probe.detail ? ` - ${probe.detail}` : ""}`);
+  }
+}
+
+async function callAskAgentCliModel({ trace, callIndex, question, conversationBlock, sources, systemPrompt }) {
+  const startedAt = nowIso();
+  const userPrompt = buildAskAgentCliUserPrompt({ question, conversationBlock, sources });
+  await writeAskAgentTracePayload(trace, "request", {
+    ...askAgentTraceBase({ ...trace, callIndex }, startedAt),
+    phase: "request",
+    model: askAgentModelLabel(),
+    system_prompt: systemPrompt,
+    user_message: userPrompt,
+    tools: [],
+  });
+
+  try {
+    const responseText = await runCliTextModel({
+      provider: ASK_AGENT_PROVIDER,
+      systemPrompt,
+      userPrompt,
+    });
+    await writeAskAgentTracePayload(trace, "response", {
+      ...askAgentTraceBase({ ...trace, callIndex }, nowIso()),
+      phase: "response",
+      duration_ms: Math.max(0, Date.now() - Date.parse(startedAt)),
+      model: askAgentModelLabel(),
+      response_text: responseText,
+      raw_response: {
+        provider: ASK_AGENT_PROVIDER,
+        model: askAgentModelLabel(),
+      },
+    });
+    return responseText;
+  } catch (error) {
+    await writeAskAgentTracePayload(trace, "response", {
+      ...askAgentTraceBase({ ...trace, callIndex }, nowIso()),
+      phase: "response",
+      duration_ms: Math.max(0, Date.now() - Date.parse(startedAt)),
+      model: askAgentModelLabel(),
+      response_text: `ERROR: ${error.message || "CLI call failed"}`,
+    });
+    throw Object.assign(new Error(error.message || "CLI call failed"), { status: 502 });
+  }
 }
 
 async function readTrackedFile(repoRelativePath) {
@@ -1773,7 +2080,7 @@ async function askKnowledgeAgent(question, history = [], traceContext = null) {
   if (!trimmedQuestion) {
     throw Object.assign(new Error("Question is required"), { status: 400 });
   }
-  if (!DEEPSEEK_API_KEY) {
+  if (ASK_AGENT_PROVIDER === "deepseek" && !DEEPSEEK_API_KEY) {
     throw Object.assign(new Error("DEEPSEEK_API_KEY is not configured"), { status: 503 });
   }
   const trace = createAskAgentTraceContext(traceContext);
@@ -1787,6 +2094,61 @@ async function askKnowledgeAgent(question, history = [], traceContext = null) {
     ? recentHistory.map((entry) => `${entry.role === "assistant" ? "Assistant" : "User"}: ${entry.content}`).join("\n\n")
     : "";
   const systemPrompt = await buildAskAgentHarnessPrompt();
+  if (ASK_AGENT_PROVIDER !== "deepseek") {
+    const initialResults = await searchLlmWikiPages(trimmedQuestion, 5);
+    const sourceMap = new Map();
+    const cliSources = [];
+    for (const result of initialResults.slice(0, 3)) {
+      const detailed = await readLlmWikiPageByToolPath(result.source_path);
+      const key = detailed.source_path || detailed.slug || detailed.title;
+      if (!sourceMap.has(key)) sourceMap.set(key, { ...detailed, source_index: sourceMap.size + 1 });
+      cliSources.push(sourceMap.get(key));
+    }
+    const searchRuns = [{
+      id: "host_search_1",
+      name: "host_search_llm_wiki",
+      arguments: JSON.stringify({ query: trimmedQuestion, top_k: 5 }),
+      result: {
+        ok: true,
+        tool: "host_search_llm_wiki",
+        results: cliSources.map((source) => sourceForAnswer(source, source.source_index)),
+      },
+      trace_call_index: 1,
+    }];
+    await writeAskAgentTraceManifest(trace);
+    const answer = String(await callAskAgentCliModel({
+      trace,
+      callIndex: 1,
+      question: trimmedQuestion,
+      conversationBlock,
+      sources: cliSources,
+      systemPrompt,
+    }) || "").trim();
+    const sources = [...sourceMap.values()]
+      .sort((left, right) => left.source_index - right.source_index)
+      .map((source) => sourceForAnswer(source, source.source_index));
+    if (!answer) {
+      await writeAskAgentTraceResponse(trace, {
+        responseText: "ERROR: CLI provider returned an empty answer",
+        sources,
+        searchRuns,
+        callIndex: 2,
+      });
+      throw Object.assign(new Error("CLI provider returned an empty answer"), { status: 502 });
+    }
+    await writeAskAgentTraceResponse(trace, {
+      responseText: answer,
+      sources,
+      searchRuns,
+      callIndex: 2,
+    });
+    return {
+      answer,
+      sources,
+      model: askAgentModelLabel(),
+      retrieval_mode: "llm_wiki",
+    };
+  }
   const tools = askAgentToolDefinitions();
   const messages = [
     { role: "system", content: systemPrompt },
@@ -1896,7 +2258,7 @@ async function askKnowledgeAgent(question, history = [], traceContext = null) {
   return {
     answer,
     sources,
-    model: SEARCH_AGENT_MODEL,
+    model: askAgentModelLabel(),
     retrieval_mode: "llm_wiki",
   };
 }
@@ -2304,8 +2666,11 @@ async function handle(request, response) {
 }
 
 await initDb();
+await runStartupProbes();
 
 createServer(handle).listen(PORT, "127.0.0.1", () => {
   console.log(`HIVE_WEB workflow server listening at http://127.0.0.1:${PORT}`);
   console.log(`MySQL database: ${process.env.DB_NAME || "hive_web"}`);
+  console.log(`[startup] ask_agent provider: ${ASK_AGENT_PROVIDER}`);
+  console.log(`[startup] runtime_agent provider: ${RUNTIME_AGENT_PROVIDER}`);
 });

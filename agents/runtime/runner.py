@@ -484,13 +484,35 @@ def build_coding_tool_outputs(
 
 
 class BaseClient:
+    def provider_name(self) -> str:
+        return self.__class__.__name__
+
+    def effective_model(self, requested_model: str) -> str:
+        return requested_model
+
     def generate(self, *, model: str, system_prompt: str, user_message: str, temperature: float) -> str:
         raise NotImplementedError
+
+
+class AgentGenerationTimeout(ValueError):
+    pass
+
+
+def normalize_provider(value: str | None) -> str:
+    normalized = (value or "deepseek").strip().lower()
+    if normalized in {"codex", "codexcli", "codex_cli"}:
+        return "codex_cli"
+    if normalized in {"claude", "claudecli", "claude_cli"}:
+        return "claude_cli"
+    return "deepseek"
 
 
 class DeepSeekClient(BaseClient):
     def __init__(self, api_key: str, base_url: str = "https://api.deepseek.com") -> None:
         self._client = OpenAI(api_key=api_key, base_url=base_url)
+
+    def provider_name(self) -> str:
+        return "deepseek"
 
     def generate(self, *, model: str, system_prompt: str, user_message: str, temperature: float) -> str:
         try:
@@ -508,6 +530,89 @@ class DeepSeekClient(BaseClient):
                 f"{ROOT_ENV_PATH} or {LOCAL_ENV_PATH}. The configured key was rejected by the API."
             ) from exc
         return response.choices[0].message.content
+
+
+class CliClient(BaseClient):
+    def __init__(
+        self,
+        provider: str,
+        *,
+        command: str,
+        model_override: str = "",
+        codex_reasoning_effort: str = "medium",
+        timeout_ms: int = 300000,
+    ) -> None:
+        self._provider = normalize_provider(provider)
+        self._command = command
+        self._model_override = model_override.strip()
+        self._codex_reasoning_effort = codex_reasoning_effort.strip()
+        self._timeout_ms = max(1000, timeout_ms)
+
+    def provider_name(self) -> str:
+        return self._provider
+
+    def effective_model(self, requested_model: str) -> str:
+        return self._model_override or requested_model
+
+    def generate(self, *, model: str, system_prompt: str, user_message: str, temperature: float) -> str:
+        if self._provider == "codex_cli":
+            args = [
+                "exec",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "workspace-write",
+                "--cd",
+                str(REPO_ROOT),
+            ]
+            selected_model = self._model_override or ""
+            if selected_model:
+                args.extend(["--model", selected_model])
+            if self._codex_reasoning_effort:
+                args.extend(["--config", f'reasoning.effort="{self._codex_reasoning_effort}"'])
+            args.append("-")
+            prompt = f"{system_prompt}\n\n{user_message}"
+        elif self._provider == "claude_cli":
+            args = [
+                "-p",
+                "--output-format",
+                "text",
+                "--permission-mode",
+                "bypassPermissions",
+                "--system-prompt",
+                system_prompt,
+            ]
+            selected_model = self._model_override or ""
+            if selected_model:
+                args.extend(["--model", selected_model])
+            prompt = user_message
+        else:
+            raise ValueError(f"Unsupported CLI provider: {self._provider}")
+
+        timeout_seconds = self._timeout_ms / 1000
+        try:
+            result = subprocess.run(
+                [self._command, *args],
+                input=prompt,
+                cwd=REPO_ROOT,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                check=False,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            command_line = " ".join([self._command, *args])
+            raise AgentGenerationTimeout(
+                f"{self._command} timed out after {timeout_seconds:.1f}s while running: {command_line}"
+            ) from exc
+        if result.returncode != 0:
+            stderr = result.stderr.strip()
+            stdout = result.stdout.strip()
+            detail = stderr or stdout or f"exit code {result.returncode}"
+            raise ValueError(f"{self._command} failed: {detail}")
+        return result.stdout.strip()
 
 
 class FixtureClient(BaseClient):
@@ -677,19 +782,32 @@ def build_hive_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> st
     """
 
 
+def runtime_provider() -> str:
+    return normalize_provider(os.getenv("RUNTIME_AGENT_PROVIDER") or os.getenv("AI_PROVIDER") or "deepseek")
+
+
+def runtime_model(configured_model: str, default_model: str = "deepseek-v4-flash") -> str:
+    provider = runtime_provider()
+    if provider == "codex_cli":
+        return os.getenv("CODEX_CLI_MODEL", "").strip() or configured_model or default_model
+    if provider == "claude_cli":
+        return os.getenv("CLAUDE_CLI_MODEL", "").strip() or configured_model or default_model
+    return configured_model or default_model
+
+
 def pr_agent_model(config: RunnerConfig) -> str:
     config_yaml = read_file(config.pr_agent_dir / "config.yaml") or ""
-    return extract_config_value(config_yaml, "model") or "deepseek-v4-flash"
+    return runtime_model(extract_config_value(config_yaml, "model"))
 
 
 def hive_agent_model(config: RunnerConfig) -> str:
     config_yaml = read_file(config.hive_agent_dir / "config.yaml") or ""
-    return extract_config_value(config_yaml, "model") or "deepseek-v4-flash"
+    return runtime_model(extract_config_value(config_yaml, "model"))
 
 
 def doc_agent_model(config: RunnerConfig) -> str:
     config_yaml = read_file(config.doc_agent_dir / "config.yaml") or ""
-    return extract_config_value(config_yaml, "model") or "deepseek-v4-flash"
+    return runtime_model(extract_config_value(config_yaml, "model"))
 
 
 def build_coding_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> str:
@@ -2136,6 +2254,8 @@ def build_knowledge_pages(config: RunnerConfig) -> bool:
         ["node", str(build_script)],
         cwd=config.website_dir.parent,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         check=False,
     )
@@ -2871,30 +2991,50 @@ def run_coding_agent(
             )
         )
 
-        agent_output = client.generate(
-            model="deepseek-v4-pro",
-            system_prompt=system_prompt,
-            user_message=user_message,
-            temperature=0.1,
-        )
-
-        tool_calls, tool_diagnostics = extract_coding_agent_tool_calls(agent_output)
-        all_diagnostics.extend(tool_diagnostics)
-        status = parse_coding_agent_status(agent_output)
-        turn_written_paths: list[Path] = []
-
-        if not tool_calls and turn == 1:
+        try:
+            agent_output = client.generate(
+                model=runtime_model("deepseek-v4-pro"),
+                system_prompt=system_prompt,
+                user_message=user_message,
+                temperature=0.1,
+            )
+        except AgentGenerationTimeout as exc:
+            message = f"Bee_Agent generation timed out on turn {turn}: {exc}"
+            print(f"WARNING: {message}")
+            all_diagnostics.append(message)
             auto_published_page = fallback_publish_synthesis_to_website(config, synthesis_path, synthesis_content, write_output)
             used_fallback = True
             if auto_published_page:
+                turn_written_paths = [synthesis_path, auto_published_page]
                 commands_run = state_payload.setdefault("commands_run", [])
                 if isinstance(commands_run, list):
                     commands_run.extend(["sync_synthesis", "build-pages"])
-            if auto_published_page:
-                turn_written_paths = [synthesis_path, auto_published_page]
-                print(f"-> Bee_Agent fallback built website page: {auto_published_page}")
+                print(f"-> Bee_Agent fallback built website page after timeout: {auto_published_page}")
             else:
-                print("WARNING: Bee_Agent returned no coding_agent_tool calls; no files changed.")
+                turn_written_paths = []
+                print("WARNING: Bee_Agent fallback could not build a website page after timeout.")
+            tool_calls = []
+            tool_diagnostics = [message]
+            status = "STOP"
+        else:
+            tool_calls, tool_diagnostics = extract_coding_agent_tool_calls(agent_output)
+            all_diagnostics.extend(tool_diagnostics)
+            status = parse_coding_agent_status(agent_output)
+            turn_written_paths = []
+
+        if not tool_calls and turn == 1:
+            if not used_fallback:
+                auto_published_page = fallback_publish_synthesis_to_website(config, synthesis_path, synthesis_content, write_output)
+                used_fallback = True
+                if auto_published_page:
+                    commands_run = state_payload.setdefault("commands_run", [])
+                    if isinstance(commands_run, list):
+                        commands_run.extend(["sync_synthesis", "build-pages"])
+                if auto_published_page:
+                    turn_written_paths = [synthesis_path, auto_published_page]
+                    print(f"-> Bee_Agent fallback built website page: {auto_published_page}")
+                else:
+                    print("WARNING: Bee_Agent returned no coding_agent_tool calls; no files changed.")
         elif tool_calls:
             turn_written_paths = execute_coding_agent_tool_calls(tool_calls, write_output=write_output)
             if turn_written_paths and write_output:
@@ -3062,6 +3202,24 @@ def build_client(args: argparse.Namespace) -> BaseClient:
 
     load_dotenv(ROOT_ENV_PATH)
     load_dotenv(LOCAL_ENV_PATH, override=False)
+    provider = normalize_provider(os.getenv("RUNTIME_AGENT_PROVIDER") or os.getenv("AI_PROVIDER") or "deepseek")
+    timeout_ms = int(os.getenv("CLI_TIMEOUT_MS", "300000"))
+    if provider == "codex_cli":
+        return CliClient(
+            provider,
+            command=os.getenv("CODEX_CLI_COMMAND", "codex"),
+            model_override=os.getenv("CODEX_CLI_MODEL", ""),
+            codex_reasoning_effort=os.getenv("CODEX_CLI_REASONING_EFFORT", "medium"),
+            timeout_ms=timeout_ms,
+        )
+    if provider == "claude_cli":
+        return CliClient(
+            provider,
+            command=os.getenv("CLAUDE_CLI_COMMAND", "claude"),
+            model_override=os.getenv("CLAUDE_CLI_MODEL", ""),
+            timeout_ms=timeout_ms,
+        )
+
     api_key = os.getenv("DEEPSEEK_API_KEY")
     if not api_key:
         raise ValueError("DEEPSEEK_API_KEY is not set in HIVE_WEB/.env or agents/runtime/.env")

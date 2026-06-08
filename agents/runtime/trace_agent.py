@@ -70,6 +70,14 @@ def response_token_estimate(payload: dict[str, object]) -> int:
     return estimate_tokens(payload.get("response_text"))
 
 
+def format_model_label(payload: dict[str, object]) -> str:
+    provider = str(payload.get("provider") or "").strip()
+    model = str(payload.get("model") or "").strip()
+    if provider and model:
+        return f"{provider}/{model}"
+    return model or provider
+
+
 def parse_iso_timestamp(value: object) -> dt.datetime | None:
     text = str(value or "").strip()
     if not text:
@@ -95,11 +103,15 @@ def build_call_search_text(call: dict[str, object]) -> str:
     request_payload = call.get("request") or {}
     response_payload = call.get("response") or {}
     fields = [
+        request_payload.get("provider"),
         request_payload.get("model"),
+        request_payload.get("requested_model"),
         request_payload.get("user_message"),
         request_payload.get("system_prompt"),
+        response_payload.get("provider"),
         response_payload.get("response_text"),
         response_payload.get("model"),
+        response_payload.get("requested_model"),
     ]
     return "\n".join(str(field or "") for field in fields).lower()
 
@@ -213,6 +225,8 @@ class TracingClient(BaseClient):
         self._call_index += 1
         started_at = dt.datetime.now(dt.timezone.utc)
         trace_stub = self._trace_dir / f"{self._run_id}_{self._call_index:03d}"
+        provider = self._inner.provider_name()
+        effective_model = self._inner.effective_model(model)
 
         request_payload = {
             "run_id": self._run_id,
@@ -223,7 +237,9 @@ class TracingClient(BaseClient):
             "target_file": format_repo_relative_or_absolute(self._target_file),
             "mode": self._mode,
             "engine": self._engine,
-            "model": model,
+            "provider": provider,
+            "model": effective_model,
+            "requested_model": model,
             "temperature": temperature,
             "token_estimate": estimate_tokens(system_prompt) + estimate_tokens(user_message),
             "system_prompt": system_prompt,
@@ -231,12 +247,35 @@ class TracingClient(BaseClient):
         }
         save_text(trace_stub.with_name(trace_stub.name + "_request.json"), json.dumps(request_payload, ensure_ascii=False, indent=2))
 
-        response_text = self._inner.generate(
-            model=model,
-            system_prompt=system_prompt,
-            user_message=user_message,
-            temperature=temperature,
-        )
+        try:
+            response_text = self._inner.generate(
+                model=model,
+                system_prompt=system_prompt,
+                user_message=user_message,
+                temperature=temperature,
+            )
+        except Exception as exc:
+            finished_at = dt.datetime.now(dt.timezone.utc)
+            response_payload = {
+                "run_id": self._run_id,
+                "call_index": self._call_index,
+                "phase": "response",
+                "timestamp_utc": finished_at.isoformat(),
+                "agent": self._agent,
+                "target_file": format_repo_relative_or_absolute(self._target_file),
+                "mode": self._mode,
+                "engine": self._engine,
+                "provider": provider,
+                "model": effective_model,
+                "requested_model": model,
+                "temperature": temperature,
+                "duration_ms": int((finished_at - started_at).total_seconds() * 1000),
+                "token_estimate": 0,
+                "response_text": "",
+                "error": f"{exc.__class__.__name__}: {exc}",
+            }
+            save_text(trace_stub.with_name(trace_stub.name + "_response.json"), json.dumps(response_payload, ensure_ascii=False, indent=2))
+            raise
 
         finished_at = dt.datetime.now(dt.timezone.utc)
         response_payload = {
@@ -248,7 +287,9 @@ class TracingClient(BaseClient):
             "target_file": format_repo_relative_or_absolute(self._target_file),
             "mode": self._mode,
             "engine": self._engine,
-            "model": model,
+            "provider": provider,
+            "model": effective_model,
+            "requested_model": model,
             "temperature": temperature,
             "duration_ms": int((finished_at - started_at).total_seconds() * 1000),
             "token_estimate": estimate_tokens(response_text),
@@ -290,7 +331,9 @@ def print_trace_payload(payload: dict[str, object]) -> None:
     print(f"===== {phase} | agent={agent} | call={call_index} | time={timestamp} =====", flush=True)
     print(f"target_file: {target_file}", flush=True)
     if phase == "REQUEST":
-        print(f"model: {payload.get('model') or ''}", flush=True)
+        print(f"model: {format_model_label(payload)}", flush=True)
+        if payload.get("requested_model") and payload.get("requested_model") != payload.get("model"):
+            print(f"requested_model: {payload.get('requested_model')}", flush=True)
         print(f"temperature: {payload.get('temperature') or ''}", flush=True)
         print(f"token_estimate: {request_token_estimate(payload)}", flush=True)
         print("", flush=True)
@@ -300,7 +343,9 @@ def print_trace_payload(payload: dict[str, object]) -> None:
         print("--- USER MESSAGE ---", flush=True)
         print(str(payload.get("user_message") or ""), flush=True)
     elif phase == "RESPONSE":
-        print(f"model: {payload.get('model') or ''}", flush=True)
+        print(f"model: {format_model_label(payload)}", flush=True)
+        if payload.get("requested_model") and payload.get("requested_model") != payload.get("model"):
+            print(f"requested_model: {payload.get('requested_model')}", flush=True)
         print(f"duration_ms: {payload.get('duration_ms') or ''}", flush=True)
         print(f"token_estimate: {response_token_estimate(payload)}", flush=True)
         print("", flush=True)
@@ -794,7 +839,7 @@ def _launch_legacy_trace_gui(trace_dir: Path, poll_interval: float) -> int:
         for index, call in enumerate(calls):
             request_payload = call.get("request") or {}
             response_payload = call.get("response") or {}
-            model = request_payload.get("model") or response_payload.get("model") or "?"
+            model = format_model_label(request_payload) or format_model_label(response_payload) or "?"
             duration_ms = response_payload.get("duration_ms")
             request_tokens = request_token_estimate(request_payload)
             response_tokens = response_token_estimate(response_payload)

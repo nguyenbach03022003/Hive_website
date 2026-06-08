@@ -64,11 +64,25 @@ PORT=8000
 WORKFLOW_PORT=8014
 WORKFLOW_SERVER_BASE=http://127.0.0.1:8014
 
+AI_PROVIDER=deepseek
+ASK_AGENT_PROVIDER=deepseek
+RUNTIME_AGENT_PROVIDER=deepseek
+
+CODEX_CLI_COMMAND=codex
+CODEX_CLI_MODEL=
+CODEX_CLI_REASONING_EFFORT=medium
+CLAUDE_CLI_COMMAND=claude
+CLAUDE_CLI_MODEL=
+
 LLM_WIKI_API_BASE=http://127.0.0.1:19828/api/v1
 LLM_WIKI_API_TOKEN=mindhive-local-token
 ```
 
 `DEEPSEEK_API_KEY` is required for live agent/model features. The app can still start without it, but live question answering and live agent runs will fail until the key is configured.
+
+Set `AI_PROVIDER` to `deepseek`, `codex_cli`, or `claude_cli` to choose the default model backend for the server. Use `ASK_AGENT_PROVIDER` or `RUNTIME_AGENT_PROVIDER` only when you want the Ask Agent and the Python workflow agents to use different backends.
+
+When using `codex_cli` or `claude_cli`, install and authenticate that CLI on the server machine first. `CODEX_CLI_MODEL` and `CLAUDE_CLI_MODEL` are optional overrides; if left blank the CLI default model is used. `CODEX_CLI_REASONING_EFFORT` is passed explicitly to `codex exec` as `reasoning.effort`.
 
 `LLM_WIKI_API_BASE` and `LLM_WIKI_API_TOKEN` are only needed when using the local `llm_wiki` integration. File-only staging still writes artifacts to the repo.
 
