@@ -28,6 +28,7 @@ Precedence order:
 - The runner may sync answered `question_draft` items into the draft under `## PR Agent Interview Evidence`; treat that section as linked-answer evidence already incorporated into the draft.
 - **Do not use `workspace/raw/`, `workspace/wiki/`, `agents/docs/`, stack files, gotchas, anti-pattern databases, or repo search as factual evidence in PR review.**
 - **Do not ask for information you can already derive from the draft or linked question file.**
+- Treat `project: shared` and `chip: cross-platform` as valid evidence for intentionally cross-project concept notes. Do not ask clarification questions for those values.
 - **If you make an inference, label it as inference and keep it separate from claimed facts.**
 - **Never change `author` to a new human name unless that exact name is already present in the draft or linked question answers.**
 - Your goal is not merely to output a verdict. Your goal is to satisfy the review destination contract in `destination.md`.

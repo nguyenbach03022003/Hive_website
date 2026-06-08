@@ -1055,46 +1055,50 @@ def main() -> int:
     }
     save_text(trace_dir / f"{run_id}_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
 
-    if args.agent == "doc":
-        run_doc_agent(
-            target_file,
-            client=trace_client,
-            config=config,
-            today=args.date,
-            write_output=not args.no_write,
-        )
-    elif args.agent == "pr":
-        run_pr_agent(
-            target_file,
-            client=trace_client,
-            config=config,
-            write_output=not args.no_write,
-        )
-    elif args.agent in {"hive", "hive_agent"}:
-        run_hive_agent(
-            target_file,
-            client=trace_client,
-            config=config,
-            write_output=not args.no_write,
-        )
-    else:
-        if args.engine == "langgraph":
-            from langgraph_engine import run_coding_agent_langgraph
-
-            run_coding_agent_langgraph(
+    try:
+        if args.agent == "doc":
+            run_doc_agent(
+                target_file,
+                client=trace_client,
+                config=config,
+                today=args.date,
+                write_output=not args.no_write,
+            )
+        elif args.agent == "pr":
+            run_pr_agent(
                 target_file,
                 client=trace_client,
                 config=config,
                 write_output=not args.no_write,
-                max_turns=args.max_turns,
+            )
+        elif args.agent in {"hive", "hive_agent"}:
+            run_hive_agent(
+                target_file,
+                client=trace_client,
+                config=config,
+                write_output=not args.no_write,
             )
         else:
-            run_coding_agent(
-                target_file,
-                client=trace_client,
-                config=config,
-                write_output=not args.no_write,
-            )
+            if args.engine == "langgraph":
+                from langgraph_engine import run_coding_agent_langgraph
+
+                run_coding_agent_langgraph(
+                    target_file,
+                    client=trace_client,
+                    config=config,
+                    write_output=not args.no_write,
+                    max_turns=args.max_turns,
+                )
+            else:
+                run_coding_agent(
+                    target_file,
+                    client=trace_client,
+                    config=config,
+                    write_output=not args.no_write,
+                )
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
 
     print(f"Trace saved under: {trace_dir.resolve()}")
     print(f"Run ID: {run_id}")

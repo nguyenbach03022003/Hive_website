@@ -33,6 +33,7 @@ Your goal is not merely to write a file. Your goal is to satisfy the destination
 - Read the raw file in full.
 - Extract metadata for all frontmatter fields: `project`, `chip`, `toolchain`, `RTOS`, `author`, and `created`.
 - **Strict No-Invention Rule:** If any field is not explicitly stated in the source, mark it `[Needs completion]`.
+- **General Concept Exception:** For cross-project foundational concept notes with no specific product ownership in the source, you may use `project: shared` and `chip: cross-platform` instead of `[Needs completion]`.
 - **Date Handling:** If `created` is missing from the source, use the `get_current_datetime` tool from `tools.md` and take `current_date`.
 - **Author Handling:** You may set `author: DocAgent` only if you are generating the draft yourself and no human author is mentioned.
 - Do not infer the chip model or project name from context if they are not explicitly named.

@@ -20,6 +20,7 @@
     - `status`: Must be `review`.
     - `author`: Must match a known engineer name (not "DocAgent").
     - `sources`: Must contain at least one `[[wikilink]]` source entry in the draft. Validate only the draft format, not the external target.
+    - `project: shared` and `chip: cross-platform` are valid values for intentionally cross-project concept notes.
 - **Author Clarification Rule:** If `author` is missing or set to a placeholder such as `[Needs completion]`, ask for the exact human name as an open question. A `Yes/No` answer is not sufficient to resolve author identity.
 - **Placeholder Rule:** Every `[Needs completion]` placeholder is a blocking gap. Ask a focused open question for each placeholder, using the field or section label as context.
 

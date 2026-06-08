@@ -59,7 +59,7 @@ Example:
 {
   "tool": "copy_source_to_llm_wiki",
   "source_path": "workspace/wiki/synthesis/2026-05-22-stm32f4-feature-rollout.md",
-  "target_path": "workspace/llm_wiki/projects/hive-web/raw/sources/hive-web/2026-05-22-stm32f4-feature-rollout.md"
+  "target_path": "workspace/llm_wiki/projects/hive-web/raw/sources/2026-05-22-stm32f4-feature-rollout.md"
 }
 ```
 

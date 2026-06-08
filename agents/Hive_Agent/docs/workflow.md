@@ -44,13 +44,13 @@ Build a plan like:
 PLAN:
 [1] CHECK   workspace/wiki/synthesis/<accepted-note>.md
     Confirm accepted source path and metadata.
-[2] CHECK   workspace/llm_wiki/<project>/raw/sources/hive-web/
+[2] CHECK   workspace/llm_wiki/<project>/raw/sources/
     Confirm the staging target exists or can be created safely.
 [3] CHECK   http://127.0.0.1:19828/api/v1
     Confirm whether API-assisted rescan is available.
 [4] CHECK   agents/Bee_Agent/README.md
     Confirm downstream publish contract.
-[5] WRITE   workspace/llm_wiki/<project>/raw/sources/hive-web/<accepted-note>.md
+[5] WRITE   workspace/llm_wiki/<project>/raw/sources/<accepted-note>.md
     Stage the accepted note as a raw source for llm_wiki.
 [6] WRITE   workspace/report/hive_ingestion_<accepted-note>.md
     Record ingestion state and verification.

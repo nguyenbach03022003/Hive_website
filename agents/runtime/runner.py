@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +13,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import AuthenticationError, OpenAI
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -22,6 +23,7 @@ INTERVIEW_EVIDENCE_HEADING = "## PR Agent Interview Evidence"
 NEEDS_COMPLETION = "[Needs completion]"
 ROOT_ENV_PATH = REPO_ROOT / ".env"
 LOCAL_ENV_PATH = SCRIPT_DIR / ".env"
+_LLM_WIKI_HEALTH_CACHE: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -196,6 +198,17 @@ def llm_wiki_api_token() -> str:
     return os.environ.get("LLM_WIKI_API_TOKEN", "mindhive-local-token")
 
 
+def llm_wiki_health(timeout: float = 3.0) -> dict[str, object]:
+    global _LLM_WIKI_HEALTH_CACHE
+    if _LLM_WIKI_HEALTH_CACHE is not None:
+        return _LLM_WIKI_HEALTH_CACHE
+    request = Request(f"{llm_wiki_api_base()}/health", headers={"Content-Type": "application/json"}, method="GET")
+    with urlopen(request, timeout=timeout) as response:
+        charset = response.headers.get_content_charset() or "utf-8"
+        _LLM_WIKI_HEALTH_CACHE = json.loads(response.read().decode(charset))
+    return _LLM_WIKI_HEALTH_CACHE
+
+
 def llm_wiki_project_id() -> str:
     project_root = Path(os.environ.get("LLM_WIKI_PROJECT_ROOT", REPO_ROOT / "workspace" / "llm_wiki" / "projects" / "hive-web")).resolve()
     return str(project_root).replace("\\", "/")
@@ -227,13 +240,42 @@ def call_llm_wiki_api(path: str, *, method: str = "GET", payload: dict[str, obje
     url = f"{llm_wiki_api_base()}{path}"
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"}
+    health = llm_wiki_health(timeout=min(timeout, 3.0))
     token = llm_wiki_api_token()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = Request(url, data=body, headers=headers, method=method)
-    with urlopen(request, timeout=timeout) as response:
-        charset = response.headers.get_content_charset() or "utf-8"
-        return json.loads(response.read().decode(charset))
+
+    def perform_request(with_auth: bool) -> dict[str, object]:
+        request_headers = dict(headers)
+        if with_auth and token:
+            request_headers["Authorization"] = f"Bearer {token}"
+        request = Request(url, data=body, headers=request_headers, method=method)
+        with urlopen(request, timeout=timeout) as response:
+            charset = response.headers.get_content_charset() or "utf-8"
+            return json.loads(response.read().decode(charset))
+
+    prefers_auth = bool(health.get("authRequired")) or (
+        bool(health.get("authConfigured")) and not bool(health.get("allowUnauthenticated"))
+    )
+    attempts: list[bool] = []
+    if prefers_auth and token:
+        attempts.append(True)
+    attempts.append(False)
+    if not prefers_auth and token:
+        attempts.append(True)
+
+    last_error: Exception | None = None
+    seen: set[bool] = set()
+    for with_auth in attempts:
+        if with_auth in seen:
+            continue
+        seen.add(with_auth)
+        try:
+            return perform_request(with_auth)
+        except HTTPError as exc:
+            last_error = exc
+            continue
+    if last_error is not None:
+        raise last_error
+    return perform_request(False)
 
 
 def search_llm_wiki(terms: list[str], *, limit: int = 8) -> tuple[list[str], str]:
@@ -451,14 +493,20 @@ class DeepSeekClient(BaseClient):
         self._client = OpenAI(api_key=api_key, base_url=base_url)
 
     def generate(self, *, model: str, system_prompt: str, user_message: str, temperature: float) -> str:
-        response = self._client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_message},
-            ],
-            temperature=temperature,
-        )
+        try:
+            response = self._client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_message},
+                ],
+                temperature=temperature,
+            )
+        except AuthenticationError as exc:
+            raise ValueError(
+                "DeepSeek authentication failed. Check DEEPSEEK_API_KEY in "
+                f"{ROOT_ENV_PATH} or {LOCAL_ENV_PATH}. The configured key was rejected by the API."
+            ) from exc
         return response.choices[0].message.content
 
 
@@ -1026,6 +1074,25 @@ def normalize_synthesis_frontmatter(text: str) -> str:
     if frontmatter is None:
         return text
     return f"---\n{frontmatter.strip()}\n---\n\n{body.lstrip()}"
+
+
+def normalize_general_concept_frontmatter(text: str, raw_content: str | None = None) -> str:
+    note_type = (extract_frontmatter_field(text, "type") or "").strip().lower()
+    if note_type != "concept":
+        return text
+
+    metadata = extract_raw_metadata(raw_content or "", Path("unknown.md"))
+    updated = text
+
+    current_project = extract_frontmatter_field(updated, "project")
+    if current_project == NEEDS_COMPLETION and not metadata.get("project"):
+        updated = upsert_frontmatter_field(updated, "project", "shared")
+
+    current_chip = extract_frontmatter_field(updated, "chip")
+    if current_chip == NEEDS_COMPLETION and not metadata.get("chip"):
+        updated = upsert_frontmatter_field(updated, "chip", "cross-platform")
+
+    return updated
 
 
 def upsert_frontmatter_field(text: str, field: str, value: str) -> str:
@@ -1919,6 +1986,32 @@ def find_llm_wiki_page_for_synthesis(config: RunnerConfig, synthesis_path: Path,
     return None
 
 
+def expected_llm_wiki_source_page(config: RunnerConfig, synthesis_path: Path) -> Path:
+    return config.llm_wiki_project_root / "wiki" / "sources" / synthesis_path.name
+
+
+def wait_for_llm_wiki_ingest(
+    config: RunnerConfig,
+    synthesis_path: Path,
+    synthesis_content: str,
+    *,
+    timeout_seconds: float = 8.0,
+    poll_interval: float = 0.5,
+) -> Path | None:
+    deadline = time.monotonic() + timeout_seconds
+    expected_page = expected_llm_wiki_source_page(config, synthesis_path)
+    while time.monotonic() < deadline:
+        if expected_page.exists() and expected_page.is_file():
+            return expected_page
+        confirmed_page = find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
+        if confirmed_page is not None:
+            return confirmed_page
+        time.sleep(poll_interval)
+    if expected_page.exists() and expected_page.is_file():
+        return expected_page
+    return find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
+
+
 def load_llm_wiki_page(absolute_path: Path) -> dict[str, object]:
     content = read_file(absolute_path)
     if content is None:
@@ -2071,7 +2164,7 @@ def fallback_publish_synthesis_to_website(config: RunnerConfig, synthesis_path: 
 
 
 def hive_stage_target_path(config: RunnerConfig, synthesis_path: Path) -> Path:
-    return config.llm_wiki_project_root / "raw" / "sources" / "hive-web" / synthesis_path.name
+    return config.llm_wiki_project_root / "raw" / "sources" / synthesis_path.name
 
 
 def hive_report_path(config: RunnerConfig, synthesis_path: Path) -> Path:
@@ -2127,6 +2220,7 @@ def render_hive_ingestion_record(
     mode: str,
     status: str,
     handoff_path: Path,
+    staged_confirmed: bool,
     rescan_called: str,
     registration_confirmed: str,
     diagnostics: list[str] | None = None,
@@ -2149,7 +2243,7 @@ def render_hive_ingestion_record(
         f"- Bee_Agent handoff: `{format_repo_relative_or_absolute(handoff_path)}`\n\n"
         "## Verification\n\n"
         "- Source note path confirmed: `yes`\n"
-        "- llm_wiki staging path confirmed: `yes`\n"
+        f"- llm_wiki staging path confirmed: `{'yes' if staged_confirmed else 'no'}`\n"
         "- Accepted metadata preserved: `yes`\n"
         f"- Rescan API called: `{rescan_called}`\n"
         f"- Runtime registration confirmed: `{registration_confirmed}`\n"
@@ -2173,7 +2267,7 @@ def build_hive_tool_outputs(config: RunnerConfig, synthesis_path: Path, synthesi
         f"- read_harness_config:\n"
         f"  accepted_root: {format_repo_relative_or_absolute(config.synthesis_dir)}\n"
         f"  llm_wiki_project_root: {format_repo_relative_or_absolute(config.llm_wiki_project_root)}\n"
-        f"  llm_wiki_ingest_subdir: raw/sources/hive-web\n"
+        f"  llm_wiki_ingest_subdir: raw/sources\n"
         f"  ingestion_report_root: {format_repo_relative_or_absolute(config.reports_dir)}\n"
         f"  bee_agent_harness: {format_repo_relative_or_absolute(config.coding_agent_dir)}\n"
         f"- current_input:\n"
@@ -2225,6 +2319,15 @@ def resolve_hive_tool_path(path_value: object, allowed_roots: list[Path]) -> Pat
     if not any(is_relative_to(resolved, root) for root in allowed_roots):
         return None
     return resolved
+
+
+def filesystem_ingest_confirmed(stage_target: Path, confirmed_page: Path) -> bool:
+    try:
+        if not stage_target.exists() or not confirmed_page.exists():
+            return False
+        return confirmed_page.stat().st_mtime >= stage_target.stat().st_mtime
+    except OSError:
+        return False
 
 
 def execute_hive_agent_tool_calls(
@@ -2360,7 +2463,7 @@ def run_hive_agent(
                 mode = "API-assisted"
                 rescan_called = "yes"
                 try:
-                    if find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content):
+                    if wait_for_llm_wiki_ingest(config, synthesis_path, synthesis_content):
                         status = "registered"
                         registration_confirmed = "yes"
                 except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError):
@@ -2368,6 +2471,28 @@ def run_hive_agent(
                     registration_confirmed = "pending"
         except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
             diagnostics.append(f"llm_wiki rescan unavailable: {exc}")
+
+    # Accept a local filesystem hit as registration confirmation when the llm_wiki
+    # runtime has already ingested the staged source but its API is unavailable.
+    if status != "registered":
+        try:
+            confirmed_page = find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
+        except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
+            confirmed_page = None
+        if confirmed_page is not None and filesystem_ingest_confirmed(stage_target, confirmed_page):
+            status = "registered"
+            if mode != "API-assisted":
+                mode = "file-only"
+            if rescan_called == "not-available":
+                rescan_called = "filesystem-confirmed"
+            registration_confirmed = "yes"
+            diagnostics.append(
+                f"llm_wiki page confirmed on disk: {format_repo_relative_or_absolute(confirmed_page)}"
+            )
+        elif confirmed_page is not None and confirmed_page.exists():
+            diagnostics.append(
+                "llm_wiki page exists on disk but is older than the staged source, so ingestion is not confirmed for this run."
+            )
 
     verification = (
         "approved note staged and llm_wiki ingestion confirmed"
@@ -2391,6 +2516,7 @@ def run_hive_agent(
         mode=mode,
         status=status,
         handoff_path=handoff_path,
+        staged_confirmed=stage_target.exists(),
         rescan_called=rescan_called,
         registration_confirmed=registration_confirmed,
         diagnostics=diagnostics,
@@ -2526,6 +2652,7 @@ def run_doc_agent(
         temperature=0.1,
     )
     clean_draft_output = extract_doc_draft_output(draft_output)
+    clean_draft_output = normalize_general_concept_frontmatter(clean_draft_output, raw_content)
 
     if write_output:
         target_filename = build_draft_filename(raw_note_path, today)
@@ -2938,6 +3065,11 @@ def build_client(args: argparse.Namespace) -> BaseClient:
     api_key = os.getenv("DEEPSEEK_API_KEY")
     if not api_key:
         raise ValueError("DEEPSEEK_API_KEY is not set in HIVE_WEB/.env or agents/runtime/.env")
+    if api_key.strip() in {"your_deepseek_api_key", "your_key_here"}:
+        raise ValueError(
+            "DEEPSEEK_API_KEY is still set to a placeholder value. "
+            f"Update {ROOT_ENV_PATH} or {LOCAL_ENV_PATH} with a valid API key."
+        )
     return DeepSeekClient(api_key=api_key)
 
 
@@ -3077,48 +3209,52 @@ def main() -> int:
     if not target_file.is_absolute():
         target_file = (Path.cwd() / target_file).resolve()
 
-    if args.agent == "doc":
-        run_doc_agent(
-            target_file,
-            client=client,
-            config=config,
-            today=args.date,
-            write_output=not args.no_write,
-        )
-    elif args.agent == "pr":
-        run_pr_agent(
-            target_file,
-            client=client,
-            config=config,
-            write_output=not args.no_write,
-        )
-    elif args.agent in {"hive", "hive_agent"}:
-        run_hive_agent(
-            target_file,
-            client=client,
-            config=config,
-            write_output=not args.no_write,
-        )
-    elif args.agent in {"code", "coding_agent", "bee_agent"}:
-        if args.engine == "langgraph":
-            from langgraph_engine import run_coding_agent_langgraph  # type: ignore[import-not-found]
+    try:
+        if args.agent == "doc":
+            run_doc_agent(
+                target_file,
+                client=client,
+                config=config,
+                today=args.date,
+                write_output=not args.no_write,
+            )
+        elif args.agent == "pr":
+            run_pr_agent(
+                target_file,
+                client=client,
+                config=config,
+                write_output=not args.no_write,
+            )
+        elif args.agent in {"hive", "hive_agent"}:
+            run_hive_agent(
+                target_file,
+                client=client,
+                config=config,
+                write_output=not args.no_write,
+            )
+        elif args.agent in {"code", "coding_agent", "bee_agent"}:
+            if args.engine == "langgraph":
+                from langgraph_engine import run_coding_agent_langgraph  # type: ignore[import-not-found]
 
-            run_coding_agent_langgraph(
-                target_file,
-                client=client,
-                config=config,
-                write_output=not args.no_write,
-                max_turns=args.max_turns,
-            )
+                run_coding_agent_langgraph(
+                    target_file,
+                    client=client,
+                    config=config,
+                    write_output=not args.no_write,
+                    max_turns=args.max_turns,
+                )
+            else:
+                run_coding_agent(
+                    target_file,
+                    client=client,
+                    config=config,
+                    write_output=not args.no_write,
+                )
         else:
-            run_coding_agent(
-                target_file,
-                client=client,
-                config=config,
-                write_output=not args.no_write,
-            )
-    else:
-        print(f"ERROR: unsupported agent: {args.agent}")
+            print(f"ERROR: unsupported agent: {args.agent}")
+            return 1
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
         return 1
     return 0
 

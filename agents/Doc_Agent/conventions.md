@@ -37,8 +37,8 @@ status: draft-auto
 tags: [tag1, tag2]
 sources:
   - "[[original-raw-filename]]"
-project: <project name or [Needs completion]>
-chip: <chip model or [Needs completion]>
+project: <project name or [Needs completion] or shared for cross-project concepts>
+chip: <chip model or [Needs completion] or cross-platform for cross-project concepts>
 domain: embedded
 confidence: low | medium | high
 confidence_note: <one sentence justifying the score — see Section 6>
@@ -47,6 +47,10 @@ confidence_note: <one sentence justifying the score — see Section 6>
 - `bug` — a defect, unexpected behavior, or silicon errata workaround.
 - `concept` — a foundational technical concept new to or poorly defined in the wiki.
 - `adr` — an Architecture Decision Record; use for design tradeoffs and technology choices.
+
+For cross-project concept notes that are intentionally general and not tied to one product, the canonical metadata is:
+- `project: shared`
+- `chip: cross-platform`
 
 > [!IMPORTANT]
 > The former `design-note` type is retired. All design decisions use `type: adr`.

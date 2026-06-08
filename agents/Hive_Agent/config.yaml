@@ -18,7 +18,7 @@ paths:
   database_file: "mysql://DB_HOST:DB_PORT/DB_NAME#knowledge_items"
   llm_wiki_repo_root: "workspace/llm_wiki"
   llm_wiki_project_root: "workspace/llm_wiki"
-  llm_wiki_ingest_subdir: "raw/sources/hive-web"
+  llm_wiki_ingest_subdir: "raw/sources"
   llm_wiki_api_base: "http://127.0.0.1:19828/api/v1"
   style_search_roots:
     - "workspace/wiki/synthesis"

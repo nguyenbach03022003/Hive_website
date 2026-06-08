@@ -7,7 +7,7 @@
 - Tags: `[tag1, tag2]`
 - Project: `<project or unknown>`
 - Chip: `<chip or unknown>`
-- llm_wiki target: `workspace/llm_wiki/<project>/raw/sources/hive-web/<filename>.md`
+- llm_wiki target: `workspace/llm_wiki/<project>/raw/sources/<filename>.md`
 - Ingest mode: `file-only | API-assisted`
 - Bee_Agent handoff: `workspace/report/hive_handoff_<filename-stem>.md`
 

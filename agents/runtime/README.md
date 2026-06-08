@@ -23,7 +23,7 @@ python -m pip install -r requirements.txt
 Preferred: use the shared root file `HIVE_WEB/.env`:
 
 ```env
-DEEPSEEK_API_KEY=your_key_here
+DEEPSEEK_API_KEY=your_deepseek_api_key
 ```
 
 Optional fallback: `agents/runtime/.env`

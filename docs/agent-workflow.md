@@ -4,7 +4,7 @@ This file preserves the high-level workflow notes from the original scaffold and
 
 - `Doc_Agent`: turns raw notes into structured drafts
 - `PR_Agent`: reviews drafts and either approves or requests clarification
-- `Hive_Agent`: stages accepted notes into `workspace/llm_wiki/raw/sources/hive-web/`
+- `Hive_Agent`: stages accepted notes into `workspace/llm_wiki/raw/sources/`
 - `Bee_Agent`: publishes approved knowledge into MySQL and generates `apps/website/knowledge/*`
 
 Primary runtime locations:

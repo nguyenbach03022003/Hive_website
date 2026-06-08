@@ -7,8 +7,8 @@ status: draft-auto
 tags: [concept, embedded]
 sources:
   - "[[{{source}}]]"
-project: [Needs completion]
-chip: [Needs completion]
+project: shared
+chip: cross-platform
 domain: embedded
 confidence: medium
 confidence_note: "[One sentence justifying this score — see conventions.md Section 6]"

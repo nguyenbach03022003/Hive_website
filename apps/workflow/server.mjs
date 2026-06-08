@@ -1,8 +1,7 @@
 import "dotenv/config";
 import { createServer } from "node:http";
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
 import { readFile, writeFile, mkdir, access, readdir } from "node:fs/promises";
 import { resolve, relative, dirname, basename } from "node:path";
 import Busboy from "busboy";
@@ -10,7 +9,6 @@ import mammoth from "mammoth";
 import { PDFParse } from "pdf-parse";
 import { ensureDatabaseExists, execute, one, query, runSqlFile } from "../../shared/mysql.mjs";
 
-const execFileAsync = promisify(execFile);
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const RAW_DIR = resolve(ROOT, "workspace", "raw");
 const UPLOAD_DIR = resolve(ROOT, "workspace", "uploads");
@@ -34,6 +32,7 @@ const PORT = Number(process.env.PORT || 8014);
 const SESSION_COOKIE = "hive_web_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const backgroundPublishRuns = new Map();
+let llmWikiHealthCache = null;
 
 
 function nowIso() {
@@ -1244,17 +1243,69 @@ async function createRawCase(ownerEmail, filename, content) {
   return rowToCase(await getCase(result.insertId));
 }
 
+function logAgentChunk(agent, targetPath, streamName, chunk) {
+  const text = String(chunk || "");
+  if (!text) return;
+  const prefix = `[${agent}:${basename(String(targetPath))}:${streamName}] `;
+  const normalized = text.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!line && index === lines.length - 1) continue;
+    const output = `${prefix}${line}\n`;
+    if (streamName === "stderr") process.stderr.write(output);
+    else process.stdout.write(output);
+  }
+}
+
 async function runAgent(agent, targetPath, args = []) {
   const baseArgs = ["trace_agent.py", agent, String(targetPath), "--mode", "live", "--trace-dir", String(TRACE_DIR), ...args];
   const executables = process.platform === "win32" ? ["py", "python"] : ["python3", "python"];
   let lastError = null;
   for (const executable of executables) {
     try {
-      return await execFileAsync(executable, baseArgs, {
-        cwd: TEST_AGENT_DIR,
-        env: process.env,
-        maxBuffer: 20 * 1024 * 1024,
+      const result = await new Promise((resolvePromise, rejectPromise) => {
+        const child = spawn(executable, baseArgs, {
+          cwd: TEST_AGENT_DIR,
+          env: process.env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        const maxBuffer = 20 * 1024 * 1024;
+
+        child.stdout?.on("data", (chunk) => {
+          const text = String(chunk);
+          stdout += text;
+          if (stdout.length > maxBuffer) stdout = stdout.slice(-maxBuffer);
+          logAgentChunk(agent, targetPath, "stdout", text);
+        });
+
+        child.stderr?.on("data", (chunk) => {
+          const text = String(chunk);
+          stderr += text;
+          if (stderr.length > maxBuffer) stderr = stderr.slice(-maxBuffer);
+          logAgentChunk(agent, targetPath, "stderr", text);
+        });
+
+        child.on("error", (error) => {
+          rejectPromise(error);
+        });
+
+        child.on("close", (code, signal) => {
+          if (code === 0) {
+            resolvePromise({ stdout, stderr, code, signal });
+            return;
+          }
+          const error = new Error(`${agent} exited with code ${code}${signal ? ` signal ${signal}` : ""}`);
+          error.code = code;
+          error.signal = signal;
+          error.stdout = stdout;
+          error.stderr = stderr;
+          rejectPromise(error);
+        });
       });
+      return result;
     } catch (error) {
       lastError = error;
       if (error.code === "ENOENT") continue;
@@ -1505,17 +1556,55 @@ function queueBackgroundPublish(caseId, actor) {
   return true;
 }
 
+async function getLlmWikiHealth() {
+  if (llmWikiHealthCache) return llmWikiHealthCache;
+  const response = await fetch(`${LLM_WIKI_API_BASE}/health`, {
+    headers: { "Content-Type": "application/json" },
+  });
+  if (!response.ok) throw new Error(`llm_wiki health failed: ${response.status}`);
+  llmWikiHealthCache = await response.json();
+  return llmWikiHealthCache;
+}
+
 async function callLlmWikiApi(path, options = {}) {
-  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
-  if (LLM_WIKI_API_TOKEN) headers.Authorization = `Bearer ${LLM_WIKI_API_TOKEN}`;
-  const response = await fetch(`${LLM_WIKI_API_BASE}${path}`, { ...options, headers });
-  if (!response.ok) throw new Error(`llm_wiki API failed: ${response.status}`);
-  return response.json();
+  const health = await getLlmWikiHealth();
+  const prefersAuth = Boolean(health.authRequired) || (Boolean(health.authConfigured) && !Boolean(health.allowUnauthenticated));
+
+  const performFetch = async (withAuth) => {
+    const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+    if (withAuth && LLM_WIKI_API_TOKEN) headers.Authorization = `Bearer ${LLM_WIKI_API_TOKEN}`;
+    const response = await fetch(`${LLM_WIKI_API_BASE}${path}`, { ...options, headers });
+    if (!response.ok) {
+      const error = new Error(`llm_wiki API failed: ${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
+    return response.json();
+  };
+
+  const attempts = [];
+  if (prefersAuth && LLM_WIKI_API_TOKEN) attempts.push(true);
+  attempts.push(false);
+  if (!prefersAuth && LLM_WIKI_API_TOKEN) attempts.push(true);
+
+  let lastError = null;
+  for (const withAuth of attempts) {
+    try {
+      return await performFetch(withAuth);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error("llm_wiki API failed");
 }
 
 async function resolveLlmWikiProject() {
   const projectsPayload = await callLlmWikiApi("/projects");
-  return (projectsPayload.projects || []).find((entry) => resolve(entry.path) === LLM_WIKI_PROJECT_ROOT) || null;
+  const expected = resolve(LLM_WIKI_PROJECT_ROOT);
+  return (projectsPayload.projects || []).find((entry) => {
+    const projectPath = resolve(entry.path);
+    return projectPath === expected || projectPath.startsWith(`${expected}\\`) || projectPath.startsWith(`${expected}/`);
+  }) || projectsPayload.currentProject || null;
 }
 
 async function confirmLlmWikiIngested({ llmWikiTarget, title, sourcePath }) {
@@ -1523,36 +1612,9 @@ async function confirmLlmWikiIngested({ llmWikiTarget, title, sourcePath }) {
   const expectedWikiSourcePath = normalizedTarget
     ? `wiki/sources/${basename(normalizedTarget)}`
     : "";
-  try {
-    const projectEntry = await resolveLlmWikiProject();
-    if (!projectEntry?.id) {
-      throw Object.assign(new Error("llm_wiki project 'hive-web' is not registered in the local runtime"), { status: 409 });
-    }
+  const fallbackAbsolutePath = expectedWikiSourcePath ? resolve(LLM_WIKI_PROJECT_ROOT, expectedWikiSourcePath) : "";
 
-    const queries = [
-      llmWikiTarget,
-      title,
-      basename(sourcePath || "", ".md"),
-    ].filter(Boolean);
-
-    for (const queryText of queries) {
-      const payload = await callLlmWikiApi(`/projects/${encodeURIComponent(projectEntry.id)}/search`, {
-        method: "POST",
-        body: JSON.stringify({ query: queryText, topK: 8, includeContent: false }),
-      });
-      for (const result of payload.results || []) {
-        const resultPath = String(result?.path || "").replaceAll("\\", "/");
-        if (
-          resultPath === normalizedTarget
-          || resultPath === expectedWikiSourcePath
-          || resultPath.endsWith(`/${basename(normalizedTarget)}`)
-        ) {
-          return { projectEntry, resultPath };
-        }
-      }
-    }
-  } catch (error) {
-    const fallbackAbsolutePath = expectedWikiSourcePath ? resolve(LLM_WIKI_PROJECT_ROOT, expectedWikiSourcePath) : "";
+  const attemptConfirm = async () => {
     if (fallbackAbsolutePath && await fileExists(fallbackAbsolutePath)) {
       return {
         projectEntry: null,
@@ -1560,18 +1622,58 @@ async function confirmLlmWikiIngested({ llmWikiTarget, title, sourcePath }) {
         readiness: "disk-fallback",
       };
     }
-    if (error?.status) throw error;
-    throw Object.assign(new Error(`llm_wiki readiness check failed: ${error.message || "unknown error"}`), { status: 409 });
+
+    try {
+      const projectEntry = await resolveLlmWikiProject();
+      if (!projectEntry?.id) {
+        throw Object.assign(new Error("llm_wiki project 'hive-web' is not registered in the local runtime"), { status: 409 });
+      }
+
+      const queries = [
+        llmWikiTarget,
+        title,
+        basename(sourcePath || "", ".md"),
+      ].filter(Boolean);
+
+      for (const queryText of queries) {
+        const payload = await callLlmWikiApi(`/projects/${encodeURIComponent(projectEntry.id)}/search`, {
+          method: "POST",
+          body: JSON.stringify({ query: queryText, topK: 8, includeContent: false }),
+        });
+        for (const result of payload.results || []) {
+          const resultPath = String(result?.path || "").replaceAll("\\", "/");
+          if (
+            resultPath === normalizedTarget
+            || resultPath === expectedWikiSourcePath
+            || resultPath.endsWith(`/${basename(normalizedTarget)}`)
+          ) {
+            return { projectEntry, resultPath };
+          }
+        }
+      }
+    } catch (error) {
+      if (fallbackAbsolutePath && await fileExists(fallbackAbsolutePath)) {
+        return {
+          projectEntry: null,
+          resultPath: expectedWikiSourcePath,
+          readiness: "disk-fallback",
+        };
+      }
+      if (error?.status) throw error;
+      throw Object.assign(new Error(`llm_wiki readiness check failed: ${error.message || "unknown error"}`), { status: 409 });
+    }
+    return null;
+  };
+
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    const confirmed = await attemptConfirm();
+    if (confirmed) return confirmed;
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 500));
   }
 
-  const fallbackAbsolutePath = expectedWikiSourcePath ? resolve(LLM_WIKI_PROJECT_ROOT, expectedWikiSourcePath) : "";
-  if (fallbackAbsolutePath && await fileExists(fallbackAbsolutePath)) {
-    return {
-      projectEntry: null,
-      resultPath: expectedWikiSourcePath,
-      readiness: "disk-fallback",
-    };
-  }
+  const confirmed = await attemptConfirm();
+  if (confirmed) return confirmed;
   throw Object.assign(new Error("llm_wiki has not ingested this note yet, and no published wiki page exists on disk yet"), { status: 409 });
 }
 
@@ -1931,7 +2033,7 @@ async function runHive(caseId, actor) {
   const details = summarizeExec(result);
   const hiveReportRelative = extractExecField(details, "HIVE_REPORT") || `workspace/report/hive_ingestion_${basename(caseRow.synthesis_path)}`;
   const handoffRelative = extractExecField(details, "HIVE_HANDOFF") || `workspace/report/hive_handoff_${basename(caseRow.synthesis_path, ".md")}.json`;
-  const llmWikiTarget = extractExecField(details, "LLM_WIKI_TARGET") || `workspace/llm_wiki/projects/hive-web/raw/sources/hive-web/${basename(caseRow.synthesis_path)}`;
+  const llmWikiTarget = extractExecField(details, "LLM_WIKI_TARGET") || `workspace/llm_wiki/projects/hive-web/raw/sources/${basename(caseRow.synthesis_path)}`;
   const mode = extractExecField(details, "LLM_WIKI_MODE") || "file-only";
   caseRow = await updateCase(caseId, {
     llm_wiki_path: llmWikiTarget,

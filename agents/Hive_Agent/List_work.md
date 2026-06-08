@@ -11,7 +11,7 @@
 
 1. Accept one reviewed and approved note from `workspace/wiki/synthesis/`.
 2. Preserve source provenance and stable tracking identity.
-3. Stage the accepted note into `workspace/llm_wiki/raw/sources/hive-web/`.
+3. Stage the accepted note into `workspace/llm_wiki/raw/sources/`.
 4. Record ingestion state for the `llm_wiki` runtime.
 5. Trigger local rescan when available.
 6. Prepare a minimal handoff artifact for `Bee_Agent`.

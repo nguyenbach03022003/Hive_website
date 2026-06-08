@@ -65,7 +65,7 @@ WORKFLOW_PORT=8014
 WORKFLOW_SERVER_BASE=http://127.0.0.1:8014
 
 LLM_WIKI_API_BASE=http://127.0.0.1:19828/api/v1
-LLM_WIKI_API_TOKEN=hiveweb-local-token
+LLM_WIKI_API_TOKEN=mindhive-local-token
 ```
 
 `DEEPSEEK_API_KEY` is required for live agent/model features. The app can still start without it, but live question answering and live agent runs will fail until the key is configured.

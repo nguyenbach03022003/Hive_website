@@ -23,7 +23,7 @@ Rules:
 - Preserve the accepted frontmatter fields already present in the note.
 - Use the note filename stem as the default tracking identity unless the host supplies a stronger immutable id.
 - Do not generate a new slug when the accepted filename already exists.
-- Stage the note into `workspace/llm_wiki/raw/sources/hive-web/` unless `config.yaml` overrides the subdirectory.
+- Stage the note into `workspace/llm_wiki/raw/sources/` unless `config.yaml` overrides the subdirectory.
 
 ---
 
