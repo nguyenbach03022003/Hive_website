@@ -4,7 +4,7 @@ import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFile, writeFile, mkdir, access, readdir } from "node:fs/promises";
-import { resolve, relative, dirname, basename } from "node:path";
+import { resolve, relative, dirname, basename, extname } from "node:path";
 import Busboy from "busboy";
 import mammoth from "mammoth";
 import { PDFParse } from "pdf-parse";
@@ -12,6 +12,8 @@ import { ensureDatabaseExists, execute, one, query, runSqlFile } from "../../sha
 
 const execFileAsync = promisify(execFile);
 const ROOT = resolve(import.meta.dirname, "..", "..");
+const ROOT_ENV_PATH = resolve(ROOT, ".env");
+const ADMIN_UI_DIR = resolve(ROOT, "apps", "workflow", "admin");
 const RAW_DIR = resolve(ROOT, "workspace", "raw");
 const UPLOAD_DIR = resolve(ROOT, "workspace", "uploads");
 const DRAFT_DIR = resolve(ROOT, "workspace", "wiki", "private", "_draft");
@@ -19,6 +21,7 @@ const QUESTION_DIR = resolve(ROOT, "workspace", "wiki", "private", "question_dra
 const SYNTHESIS_DIR = resolve(ROOT, "workspace", "wiki", "synthesis");
 const REPORT_DIR = resolve(ROOT, "workspace", "report");
 const TRACE_DIR = resolve(REPORT_DIR, "agent_traces");
+const SERVER_CONFIG_PATH = resolve(REPORT_DIR, "server_config.json");
 const TEST_AGENT_DIR = resolve(ROOT, "agents", "runtime");
 const BUILD_SCRIPT = resolve(ROOT, "apps", "website", "build-pages.mjs");
 const SCHEMA_PATH = resolve(ROOT, "ops", "schema.sql");
@@ -32,6 +35,28 @@ const SEARCH_AGENT_MODEL = process.env.SEARCH_AGENT_MODEL || "deepseek-v4-flash"
 const PORT = Number(process.env.PORT || 8014);
 const SESSION_COOKIE = "hive_web_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const DEFAULT_SERVER_CONFIG = {
+  provider: "api",
+  api: {
+    baseUrl: DEEPSEEK_API_BASE,
+    apiKey: "",
+  },
+  cli: {
+    codexCommand: process.platform === "win32" ? "codex.cmd" : "codex",
+    claudeCommand: process.platform === "win32" ? "claude.cmd" : "claude",
+  },
+  model: {
+    name: "deepseek-v4-flash",
+    thinking: false,
+    thinkingMode: "off",
+    thinkingBudgetTokens: 0,
+  },
+  trace: {
+    enabled: true,
+    maxRuns: 30,
+  },
+};
 
 
 function nowIso() {
@@ -64,6 +89,72 @@ function parseScalar(value) {
     return clean.slice(1, -1);
   }
   return clean;
+}
+
+function clampNumber(value, fallback, min, max) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(numeric)));
+}
+
+function usableApiKey(value) {
+  const key = String(value || "").trim();
+  if (!key) return "";
+  if (/^https?:\/\//i.test(key)) return "";
+  if (/^(your_|replace_|sk-?example|example|changeme)/i.test(key)) return "";
+  if (key === "your_deepseek_api_key") return "";
+  return key;
+}
+
+function mergeServerConfig(input = {}, previous = DEFAULT_SERVER_CONFIG) {
+  const provider = ["api", "codex_cli", "claude_cli"].includes(String(input.provider || previous.provider))
+    ? String(input.provider || previous.provider)
+    : "api";
+  let apiKeyInput = String(previous.api?.apiKey || "");
+  if (input.api?.clearApiKey) {
+    apiKeyInput = "";
+  } else if (input.api && Object.prototype.hasOwnProperty.call(input.api, "apiKey")) {
+    apiKeyInput = String(input.api.apiKey || "").trim();
+  }
+  if (/^https?:\/\//i.test(apiKeyInput)) {
+    throw Object.assign(new Error("API key field contains a URL. Paste the provider API key, not the server config page address."), { status: 400 });
+  }
+  const modelName = String(input.model?.name || previous.model?.name || DEFAULT_SERVER_CONFIG.model.name).trim();
+  const legacyThinking = Boolean(input.model?.thinking ?? previous.model?.thinking ?? DEFAULT_SERVER_CONFIG.model.thinking);
+  const requestedThinkingMode = String(input.model?.thinkingMode || previous.model?.thinkingMode || (legacyThinking ? "auto" : "off"));
+  const thinkingMode = ["off", "auto", "low", "medium", "high"].includes(requestedThinkingMode) ? requestedThinkingMode : "off";
+  return {
+    provider,
+    api: {
+      baseUrl: String(input.api?.baseUrl || previous.api?.baseUrl || DEFAULT_SERVER_CONFIG.api.baseUrl).trim().replace(/\/$/, ""),
+      apiKey: apiKeyInput,
+    },
+    cli: {
+      codexCommand: String(input.cli?.codexCommand || previous.cli?.codexCommand || DEFAULT_SERVER_CONFIG.cli.codexCommand).trim(),
+      claudeCommand: String(input.cli?.claudeCommand || previous.cli?.claudeCommand || DEFAULT_SERVER_CONFIG.cli.claudeCommand).trim(),
+    },
+    model: {
+      name: modelName || DEFAULT_SERVER_CONFIG.model.name,
+      thinking: thinkingMode !== "off",
+      thinkingMode,
+      thinkingBudgetTokens: clampNumber(input.model?.thinkingBudgetTokens ?? previous.model?.thinkingBudgetTokens, 0, 0, 200000),
+    },
+    trace: {
+      enabled: Boolean(input.trace?.enabled ?? previous.trace?.enabled ?? DEFAULT_SERVER_CONFIG.trace.enabled),
+      maxRuns: clampNumber(input.trace?.maxRuns ?? previous.trace?.maxRuns, DEFAULT_SERVER_CONFIG.trace.maxRuns, 5, 100),
+    },
+  };
+}
+
+function publicServerConfig(config) {
+  return {
+    ...config,
+    api: {
+      baseUrl: config.api.baseUrl,
+      apiKey: "",
+      apiKeyConfigured: Boolean(usableApiKey(config.api.apiKey) || usableApiKey(DEEPSEEK_API_KEY)),
+    },
+  };
 }
 
 function decodeTextBuffer(buffer) {
@@ -640,6 +731,155 @@ async function ensureDir(path) {
   await mkdir(path, { recursive: true });
 }
 
+function serializeEnvValue(value) {
+  const text = String(value ?? "");
+  if (!text) return "";
+  if (/[\s#"']/u.test(text)) return JSON.stringify(text);
+  return text;
+}
+
+async function upsertEnvFile(updates) {
+  let content = "";
+  try {
+    content = await readFile(ROOT_ENV_PATH, "utf8");
+  } catch {}
+  const lines = content ? content.replace(/\r\n/g, "\n").split("\n") : [];
+  const seen = new Set();
+  const nextLines = lines.map((line) => {
+    const match = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=/);
+    if (!match) return line;
+    const key = match[1];
+    if (!Object.prototype.hasOwnProperty.call(updates, key)) return line;
+    seen.add(key);
+    return `${key}=${serializeEnvValue(updates[key])}`;
+  });
+  const missing = Object.entries(updates)
+    .filter(([key]) => !seen.has(key))
+    .map(([key, value]) => `${key}=${serializeEnvValue(value)}`);
+  if (missing.length) {
+    if (nextLines.length && nextLines[nextLines.length - 1] !== "") nextLines.push("");
+    nextLines.push("# HIVE_WEB server console");
+    nextLines.push(...missing);
+  }
+  await writeFile(ROOT_ENV_PATH, `${nextLines.join("\n").replace(/\n+$/u, "")}\n`, "utf8");
+}
+
+function configToEnvUpdates(config) {
+  const apiKey = usableApiKey(config.api.apiKey);
+  return {
+    HIVE_AGENT_PROVIDER: config.provider,
+    HIVE_AGENT_MODEL: config.model.name,
+    HIVE_DOC_AGENT_MODEL: config.model.name,
+    HIVE_PR_AGENT_MODEL: config.model.name,
+    HIVE_HIVE_AGENT_MODEL: config.model.name,
+    HIVE_BEE_AGENT_MODEL: config.model.name,
+    HIVE_THINKING_ENABLED: config.model.thinking ? "1" : "0",
+    HIVE_THINKING_MODE: config.model.thinkingMode,
+    HIVE_THINKING_BUDGET_TOKENS: String(config.model.thinkingBudgetTokens || 0),
+    HIVE_CODEX_COMMAND: config.cli.codexCommand,
+    HIVE_CLAUDE_COMMAND: config.cli.claudeCommand,
+    DEEPSEEK_API_BASE: config.api.baseUrl,
+    DEEPSEEK_API_KEY: apiKey,
+  };
+}
+
+async function readServerConfig() {
+  try {
+    const content = await readFile(SERVER_CONFIG_PATH, "utf8");
+    return mergeServerConfig(JSON.parse(content), DEFAULT_SERVER_CONFIG);
+  } catch {
+    return mergeServerConfig({}, DEFAULT_SERVER_CONFIG);
+  }
+}
+
+async function saveServerConfig(input) {
+  const previous = await readServerConfig();
+  const next = mergeServerConfig(input, previous);
+  await ensureDir(REPORT_DIR);
+  await writeFile(SERVER_CONFIG_PATH, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  await upsertEnvFile(configToEnvUpdates(next));
+  return next;
+}
+
+function buildAgentEnv(config) {
+  const apiKey = usableApiKey(config.api.apiKey) || usableApiKey(DEEPSEEK_API_KEY);
+  const apiBase = config.api.baseUrl || DEEPSEEK_API_BASE;
+  return {
+    HIVE_AGENT_PROVIDER: config.provider,
+    HIVE_AGENT_MODEL: config.model.name,
+    HIVE_DOC_AGENT_MODEL: config.model.name,
+    HIVE_PR_AGENT_MODEL: config.model.name,
+    HIVE_HIVE_AGENT_MODEL: config.model.name,
+    HIVE_BEE_AGENT_MODEL: config.model.name,
+    HIVE_THINKING_ENABLED: config.model.thinking ? "1" : "0",
+    HIVE_THINKING_MODE: config.model.thinkingMode,
+    HIVE_THINKING_BUDGET_TOKENS: String(config.model.thinkingBudgetTokens || 0),
+    HIVE_CODEX_COMMAND: config.cli.codexCommand,
+    HIVE_CLAUDE_COMMAND: config.cli.claudeCommand,
+    DEEPSEEK_API_BASE: apiBase,
+    ...(apiKey ? { DEEPSEEK_API_KEY: apiKey } : {}),
+  };
+}
+
+async function testCliCommand(command) {
+  let cleanCommand = String(command || "").trim();
+  cleanCommand = cleanCommand.replace(/^"(.*)"$/, "$1");
+  if (process.platform === "win32" && /^[a-z0-9_-]+$/i.test(cleanCommand)) {
+    cleanCommand = `${cleanCommand}.cmd`;
+  }
+  if (!cleanCommand) throw Object.assign(new Error("CLI command is empty"), { status: 400 });
+  if (/[\r\n&|<>^%]/.test(cleanCommand)) {
+    throw Object.assign(new Error("CLI command contains unsupported shell characters"), { status: 400 });
+  }
+  const isWindowsCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(cleanCommand);
+  const executable = isWindowsCmd ? "cmd.exe" : cleanCommand;
+  const commandLine = /\s/.test(cleanCommand) ? `call "${cleanCommand}" --version` : `${cleanCommand} --version`;
+  const args = isWindowsCmd ? ["/d", "/s", "/c", commandLine] : ["--version"];
+  const result = await execFileAsync(executable, args, {
+    cwd: ROOT,
+    env: process.env,
+    timeout: 12000,
+    maxBuffer: 1024 * 1024,
+  });
+  return {
+    ok: true,
+    command: cleanCommand,
+    output: [String(result.stdout || "").trim(), String(result.stderr || "").trim()].filter(Boolean).join("\n").slice(0, 2000),
+  };
+}
+
+async function testApiConfig(config) {
+  const apiKey = usableApiKey(config.api.apiKey) || usableApiKey(DEEPSEEK_API_KEY);
+  const baseUrl = String(config.api.baseUrl || DEEPSEEK_API_BASE).replace(/\/$/, "");
+  if (!apiKey) throw Object.assign(new Error("API key is not configured"), { status: 400 });
+  const started = Date.now();
+  const upstream = await fetch(`${baseUrl}/models`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+  });
+  const text = await upstream.text();
+  if (!upstream.ok) {
+    throw Object.assign(new Error(`API returned ${upstream.status}: ${text.slice(0, 500)}`), { status: 502 });
+  }
+  return {
+    ok: true,
+    provider: "api",
+    baseUrl,
+    latency_ms: Date.now() - started,
+    sample: text.slice(0, 1200),
+  };
+}
+
+async function testServerConfig(input = null) {
+  const config = input ? mergeServerConfig(input, await readServerConfig()) : await readServerConfig();
+  if (config.provider === "codex_cli") return await testCliCommand(config.cli.codexCommand);
+  if (config.provider === "claude_cli") return await testCliCommand(config.cli.claudeCommand);
+  return await testApiConfig(config);
+}
+
 async function parseMultipartUpload(request) {
   return await new Promise((resolvePromise, rejectPromise) => {
     const busboy = Busboy({ headers: request.headers });
@@ -913,19 +1153,28 @@ async function createRawCase(ownerEmail, filename, content) {
 }
 
 async function runAgent(agent, targetPath, args = []) {
-  const baseArgs = ["trace_agent.py", agent, String(targetPath), "--mode", "live", "--trace-dir", String(TRACE_DIR), ...args];
+  const serverConfig = await readServerConfig();
+  if (serverConfig.provider === "api" && !(usableApiKey(serverConfig.api.apiKey) || usableApiKey(DEEPSEEK_API_KEY))) {
+    throw Object.assign(new Error("API provider is selected but no API key is configured"), { status: 409 });
+  }
+  const agentEnv = buildAgentEnv(serverConfig);
+  const baseArgs = serverConfig.trace.enabled
+    ? ["trace_agent.py", agent, String(targetPath), "--mode", "live", "--trace-dir", String(TRACE_DIR), ...args]
+    : ["runner.py", agent, String(targetPath), "--mode", "live", ...args];
   const executables = process.platform === "win32" ? ["py", "python"] : ["python3", "python"];
   let lastError = null;
   for (const executable of executables) {
     try {
       return await execFileAsync(executable, baseArgs, {
         cwd: TEST_AGENT_DIR,
-        env: process.env,
+        env: { ...process.env, ...agentEnv },
         maxBuffer: 20 * 1024 * 1024,
       });
     } catch (error) {
       lastError = error;
       if (error.code === "ENOENT") continue;
+      const stderr = String(error.stderr || "");
+      if (process.platform === "win32" && executable === "py" && stderr.includes("No installed Python found")) continue;
       break;
     }
   }
@@ -980,6 +1229,27 @@ async function readAgentTraces(caseItem, limit = 6) {
         calls: await readTraceRun(String(manifest.run_id || "")),
       });
       if (traces.length >= limit) break;
+    }
+    return traces;
+  } catch {
+    return [];
+  }
+}
+
+async function readAllAgentTraces(limit = 30) {
+  try {
+    const entries = await readdir(TRACE_DIR);
+    const manifestFiles = entries
+      .filter((name) => name.endsWith("_manifest.json"))
+      .sort((left, right) => right.localeCompare(left))
+      .slice(0, clampNumber(limit, 30, 5, 100));
+    const traces = [];
+    for (const name of manifestFiles) {
+      const manifest = JSON.parse(await readFile(resolve(TRACE_DIR, name), "utf8"));
+      traces.push({
+        manifest,
+        calls: await readTraceRun(String(manifest.run_id || "")),
+      });
     }
     return traces;
   } catch {
@@ -1274,8 +1544,12 @@ async function askKnowledgeAgent(question, history = []) {
   if (!trimmedQuestion) {
     throw Object.assign(new Error("Question is required"), { status: 400 });
   }
-  if (!DEEPSEEK_API_KEY) {
-    throw Object.assign(new Error("DEEPSEEK_API_KEY is not configured"), { status: 503 });
+  const serverConfig = await readServerConfig();
+  const apiKey = usableApiKey(serverConfig.api.apiKey) || usableApiKey(DEEPSEEK_API_KEY);
+  const apiBase = (serverConfig.api.baseUrl || DEEPSEEK_API_BASE).replace(/\/$/, "");
+  const modelName = serverConfig.model.name || SEARCH_AGENT_MODEL;
+  if (!apiKey) {
+    throw Object.assign(new Error("API key is not configured"), { status: 503 });
   }
 
   const recentHistory = Array.isArray(history)
@@ -1312,14 +1586,14 @@ async function askKnowledgeAgent(question, history = []) {
     ? recentHistory.map((entry) => `${entry.role === "assistant" ? "Assistant" : "User"}: ${entry.content}`).join("\n\n")
     : "";
 
-  const response = await fetch(`${DEEPSEEK_API_BASE}/chat/completions`, {
+  const response = await fetch(`${apiBase}/chat/completions`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${DEEPSEEK_API_KEY}`,
+      Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({
-      model: SEARCH_AGENT_MODEL,
+      model: modelName,
       temperature: 0.1,
       messages: [
         {
@@ -1561,6 +1835,31 @@ function sendJson(response, status, payload, extraHeaders = {}) {
   response.end(body);
 }
 
+async function serveAdminUi(response, pathname) {
+  const requested = pathname === "/server-config" ? "/server-config.html" : pathname;
+  const filePath = resolve(ADMIN_UI_DIR, `.${decodeURIComponent(requested)}`);
+  if (!ensureWithinRoot(filePath, ADMIN_UI_DIR)) {
+    response.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+    response.end("Forbidden");
+    return;
+  }
+  try {
+    const types = {
+      ".html": "text/html; charset=utf-8",
+      ".js": "text/javascript; charset=utf-8",
+      ".css": "text/css; charset=utf-8",
+    };
+    response.writeHead(200, {
+      "Content-Type": types[extname(filePath)] || "application/octet-stream",
+      "Cache-Control": "no-store, max-age=0",
+    });
+    response.end(await readFile(filePath));
+  } catch {
+    response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    response.end("Not found");
+  }
+}
+
 async function readJson(request) {
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
@@ -1571,6 +1870,11 @@ async function readJson(request) {
 async function handle(request, response) {
   const { pathname } = new URL(request.url, `http://${request.headers.host}`);
   try {
+    if (request.method === "GET" && ["/server-config", "/server-config.html", "/server-config.js"].includes(pathname)) {
+      await serveAdminUi(response, pathname);
+      return;
+    }
+
     if (request.method === "OPTIONS") {
       response.writeHead(204, {
         "Access-Control-Allow-Origin": process.env.CORS_ORIGIN || "*",
@@ -1584,6 +1888,32 @@ async function handle(request, response) {
 
     if (request.method === "GET" && pathname === "/api/health") {
       sendJson(response, 200, { ok: true, service: "workflow_server", time: nowIso() });
+      return;
+    }
+    if (request.method === "GET" && pathname === "/api/admin/config") {
+      const user = await requireUser(request);
+      sendJson(response, 200, {
+        config: publicServerConfig(await readServerConfig()),
+        user: { email: user.email, display_name: user.display_name, role: user.role },
+      });
+      return;
+    }
+    if (request.method === "POST" && pathname === "/api/admin/config") {
+      await requireRole(request, "admin");
+      const body = await readJson(request);
+      sendJson(response, 200, { config: publicServerConfig(await saveServerConfig(body.config || body)) });
+      return;
+    }
+    if (request.method === "POST" && pathname === "/api/admin/config/test") {
+      await requireRole(request, "admin");
+      const body = await readJson(request);
+      sendJson(response, 200, { result: await testServerConfig(body.config || null) });
+      return;
+    }
+    if (request.method === "GET" && pathname === "/api/admin/traces") {
+      await requireUser(request);
+      const search = new URL(request.url, `http://${request.headers.host}`).searchParams;
+      sendJson(response, 200, { traces: await readAllAgentTraces(search.get("limit") || 30) }, { "Cache-Control": "no-store, max-age=0" });
       return;
     }
     if (request.method === "GET" && pathname === "/api/knowledge") {

@@ -447,6 +447,70 @@ class DeepSeekClient(BaseClient):
         return response.choices[0].message.content
 
 
+class CliClient(BaseClient):
+    def __init__(self, command: str, provider: str) -> None:
+        self._command = command.strip()
+        self._provider = provider
+
+    def _run(self, args: list[str], prompt: str) -> str:
+        if not self._command:
+            raise ValueError(f"{self._provider} command is empty")
+        if re.search(r"[\r\n&|<>^%]", self._command):
+            raise ValueError(f"{self._provider} command contains unsupported shell characters")
+        if os.name == "nt" and re.search(r"\.(cmd|bat)$", self._command, re.IGNORECASE):
+            command_line = " ".join([self._command, *args])
+            process_args = ["cmd.exe", "/d", "/s", "/c", command_line]
+        else:
+            process_args = [self._command, *args]
+        result = subprocess.run(
+            process_args,
+            input=prompt,
+            text=True,
+            capture_output=True,
+            cwd=REPO_ROOT,
+            timeout=int(os.getenv("HIVE_CLI_TIMEOUT_SECONDS", "180")),
+            encoding="utf-8",
+            errors="replace",
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(f"{self._provider} CLI failed with exit code {result.returncode}: {detail}")
+        return (result.stdout or "").strip()
+
+
+class CodexCliClient(CliClient):
+    def generate(self, *, model: str, system_prompt: str, user_message: str, temperature: float) -> str:
+        prompt = (
+            "You are being used as a non-interactive model backend for HIVE_WEB.\n"
+            "Return only the requested agent output. Do not edit files directly.\n\n"
+            f"--- SYSTEM PROMPT ---\n{system_prompt}\n\n"
+            f"--- USER MESSAGE ---\n{user_message}\n"
+        )
+        args = [
+            "exec",
+            "-",
+            "-m",
+            model,
+            "-s",
+            "read-only",
+            "--skip-git-repo-check",
+            "--color",
+            "never",
+        ]
+        return self._run(args, prompt)
+
+
+class ClaudeCliClient(CliClient):
+    def generate(self, *, model: str, system_prompt: str, user_message: str, temperature: float) -> str:
+        prompt = (
+            "Return only the requested HIVE_WEB agent output. Do not edit files directly.\n\n"
+            f"--- SYSTEM PROMPT ---\n{system_prompt}\n\n"
+            f"--- USER MESSAGE ---\n{user_message}\n"
+        )
+        args = ["-p", prompt, "--model", model]
+        return self._run(args, "")
+
+
 class FixtureClient(BaseClient):
     def __init__(self, response_file: Path) -> None:
         self._response_file = response_file.resolve()
@@ -613,17 +677,17 @@ def build_hive_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> st
 
 def pr_agent_model(config: RunnerConfig) -> str:
     config_yaml = read_file(config.pr_agent_dir / "config.yaml") or ""
-    return extract_config_value(config_yaml, "model") or "deepseek-v4-pro"
+    return os.getenv("HIVE_PR_AGENT_MODEL") or os.getenv("HIVE_AGENT_MODEL") or extract_config_value(config_yaml, "model") or "deepseek-v4-pro"
 
 
 def hive_agent_model(config: RunnerConfig) -> str:
     config_yaml = read_file(config.hive_agent_dir / "config.yaml") or ""
-    return extract_config_value(config_yaml, "model") or "deepseek-v4-flash"
+    return os.getenv("HIVE_HIVE_AGENT_MODEL") or os.getenv("HIVE_AGENT_MODEL") or extract_config_value(config_yaml, "model") or "deepseek-v4-flash"
 
 
 def doc_agent_model(config: RunnerConfig) -> str:
     config_yaml = read_file(config.doc_agent_dir / "config.yaml") or ""
-    return extract_config_value(config_yaml, "model") or "deepseek-v4-flash"
+    return os.getenv("HIVE_DOC_AGENT_MODEL") or os.getenv("HIVE_AGENT_MODEL") or extract_config_value(config_yaml, "model") or "deepseek-v4-flash"
 
 
 def build_coding_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> str:
@@ -2672,7 +2736,7 @@ def run_coding_agent(
         )
 
         agent_output = client.generate(
-            model="deepseek-v4-pro",
+            model=os.getenv("HIVE_BEE_AGENT_MODEL") or os.getenv("HIVE_AGENT_MODEL") or "deepseek-v4-pro",
             system_prompt=system_prompt,
             user_message=user_message,
             temperature=0.1,
@@ -2862,10 +2926,19 @@ def build_client(args: argparse.Namespace) -> BaseClient:
 
     load_dotenv(ROOT_ENV_PATH)
     load_dotenv(LOCAL_ENV_PATH, override=False)
+    provider = os.getenv("HIVE_AGENT_PROVIDER", "api")
+    if provider == "codex_cli":
+        command = os.getenv("HIVE_CODEX_COMMAND") or ("codex.cmd" if os.name == "nt" else "codex")
+        return CodexCliClient(command, "Codex")
+    if provider == "claude_cli":
+        command = os.getenv("HIVE_CLAUDE_COMMAND") or ("claude.cmd" if os.name == "nt" else "claude")
+        return ClaudeCliClient(command, "Claude")
+    if provider != "api":
+        raise ValueError(f"Unsupported HIVE_AGENT_PROVIDER: {provider}")
     api_key = os.getenv("DEEPSEEK_API_KEY")
     if not api_key:
         raise ValueError("DEEPSEEK_API_KEY is not set in HIVE_WEB/.env or agents/runtime/.env")
-    return DeepSeekClient(api_key=api_key)
+    return DeepSeekClient(api_key=api_key, base_url=os.getenv("DEEPSEEK_API_BASE", "https://api.deepseek.com"))
 
 
 def choose_client_interactively(args: argparse.Namespace) -> BaseClient | None:

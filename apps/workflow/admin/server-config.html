@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HIVE_WEB Server Console</title>
+  <meta name="description" content="Local server console for HIVE_WEB runtime configuration and agent traces.">
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #eef1f4;
+      --panel: #ffffff;
+      --soft: #f6f8fa;
+      --line: #d9e0e7;
+      --text: #17202a;
+      --muted: #637083;
+      --accent: #0f766e;
+      --warn: #a16207;
+      --danger: #b42318;
+      --ok: #15803d;
+      --mono: Consolas, "JetBrains Mono", monospace;
+      --sans: "Segoe UI", Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      padding: 14px 28px;
+      border-bottom: 1px solid var(--line);
+      background: var(--panel);
+    }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 20px; }
+    h2 { font-size: 15px; }
+    button, input, select { font: inherit; }
+    button {
+      border: 1px solid var(--accent);
+      border-radius: 8px;
+      padding: 9px 12px;
+      background: var(--accent);
+      color: white;
+      cursor: pointer;
+      font-weight: 700;
+    }
+    button.secondary {
+      border-color: var(--line);
+      background: var(--soft);
+      color: var(--text);
+    }
+    button.tab {
+      border-color: var(--line);
+      background: white;
+      color: var(--muted);
+      padding: 7px 10px;
+    }
+    button.tab.active {
+      border-color: var(--accent);
+      background: #e7f5f3;
+      color: var(--accent);
+    }
+    main {
+      display: grid;
+      grid-template-columns: minmax(340px, 0.8fr) minmax(0, 1.2fr);
+      gap: 18px;
+      padding: 22px;
+    }
+    .panel {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      padding: 16px;
+    }
+    .stack { display: grid; gap: 14px; }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .toolbar {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+    .muted { color: var(--muted); font-size: 12px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 4px 9px;
+      background: var(--soft);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+    }
+    label {
+      display: grid;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+    }
+    input, select {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 9px 10px;
+      background: white;
+      color: var(--text);
+    }
+    fieldset {
+      display: grid;
+      gap: 12px;
+      margin: 0;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+      background: var(--soft);
+    }
+    legend { padding: 0 6px; font-weight: 800; color: var(--text); }
+    .check {
+      grid-template-columns: auto minmax(0, 1fr);
+      align-items: center;
+    }
+    .check input { width: 18px; height: 18px; }
+    pre {
+      min-height: 160px;
+      max-height: 520px;
+      overflow: auto;
+      margin: 0;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 12px;
+      background: #111827;
+      color: #f9fafb;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .login {
+      max-width: 420px;
+      margin: 70px auto;
+    }
+    .hidden { display: none !important; }
+    .trace-grid {
+      display: grid;
+      grid-template-columns: minmax(220px, 0.42fr) minmax(0, 1fr);
+      gap: 12px;
+    }
+    .trace-viewer {
+      display: grid;
+      gap: 12px;
+    }
+    .trace-detail-grid {
+      display: grid;
+      grid-template-columns: minmax(160px, 0.3fr) minmax(0, 1fr);
+      gap: 12px;
+    }
+    .trace-list {
+      display: grid;
+      align-content: start;
+      gap: 8px;
+      max-height: 520px;
+      overflow: auto;
+    }
+    .trace-call-list {
+      display: grid;
+      align-content: start;
+      gap: 8px;
+      max-height: 520px;
+      overflow: auto;
+    }
+    .trace-item {
+      display: grid;
+      gap: 4px;
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px;
+      background: white;
+      color: var(--muted);
+      text-align: left;
+      cursor: pointer;
+    }
+    .trace-item.active {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .trace-call {
+      border-color: var(--line);
+      background: white;
+      color: var(--muted);
+      text-align: left;
+    }
+    .trace-call.active {
+      border-color: var(--accent);
+      color: var(--text);
+      background: #e7f5f3;
+    }
+    .trace-item code {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    @media (max-width: 980px) {
+      main, .trace-grid, .trace-detail-grid { grid-template-columns: 1fr; }
+      header { align-items: start; flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>HIVE_WEB Server Console</h1>
+      <p class="muted">Local workflow-server configuration. This page is separate from the public website UI.</p>
+    </div>
+    <div class="row">
+      <span class="badge" id="user-label">No session</span>
+      <button class="secondary" type="button" id="logout-button">Log out</button>
+    </div>
+  </header>
+
+  <section class="panel login hidden" id="login-panel">
+    <form class="stack" id="login-form">
+      <div>
+        <h2>Admin sign in</h2>
+        <p class="muted">Use a local admin account to edit server settings.</p>
+      </div>
+      <label>Email <input id="login-email" type="email" value="admin@hiveweb.local"></label>
+      <label>Password <input id="login-password" type="password" value="admin123"></label>
+      <button type="submit">Sign in</button>
+      <p class="muted" id="login-status"></p>
+    </form>
+  </section>
+
+  <main id="console-main" class="hidden">
+    <section class="panel stack">
+      <div class="row">
+        <div>
+          <h2>Runtime Config</h2>
+          <p class="muted">Saved to .env and mirrored to workspace/report/server_config.json.</p>
+        </div>
+        <span class="badge" id="save-state">Loaded</span>
+      </div>
+
+      <form class="stack" id="server-config-form">
+        <fieldset>
+          <legend>Agent backend</legend>
+          <label>Provider
+            <select id="provider-select">
+              <option value="api">OpenAI-compatible API</option>
+              <option value="codex_cli">Codex CLI</option>
+              <option value="claude_cli">Claude CLI</option>
+            </select>
+          </label>
+          <label>Model <input id="model-name" list="model-options" placeholder="deepseek-v4-flash"></label>
+          <datalist id="model-options">
+            <option value="deepseek-v4-flash"></option>
+            <option value="deepseek-v4-pro"></option>
+            <option value="gpt-5"></option>
+            <option value="claude-sonnet-4"></option>
+          </datalist>
+          <label>Thinking mode
+            <select id="thinking-mode">
+              <option value="off">Off</option>
+              <option value="auto">Auto</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+            </select>
+          </label>
+          <label>Thinking budget tokens <input id="thinking-budget" type="number" min="0" max="200000" step="1000" placeholder="0"></label>
+        </fieldset>
+
+        <fieldset data-provider-panel="api">
+          <legend>API</legend>
+          <label>Base URL <input id="api-base-url" type="url" placeholder="https://api.deepseek.com"></label>
+          <label>API key <input id="api-key" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing key"></label>
+          <label class="check"><input id="api-clear-key" type="checkbox"><span>Clear saved API key</span></label>
+          <p class="muted" id="api-key-state"></p>
+        </fieldset>
+
+        <fieldset data-provider-panel="codex_cli">
+          <legend>Codex CLI</legend>
+          <label>Command <input id="codex-command" placeholder="codex.cmd"></label>
+          <p class="muted">Live workflow agents run through <code>codex exec</code>. The runner still writes files; Codex is used only as the model backend.</p>
+        </fieldset>
+
+        <fieldset data-provider-panel="claude_cli">
+          <legend>Claude CLI</legend>
+          <label>Command <input id="claude-command" placeholder="claude.cmd"></label>
+          <p class="muted">Live workflow agents run through the configured Claude command when it is installed and authenticated.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Trace</legend>
+          <label class="check"><input id="trace-enabled" type="checkbox"><span>Write agent traces</span></label>
+          <label>Runs to show <input id="trace-limit" type="number" min="5" max="100" step="1"></label>
+        </fieldset>
+
+        <div class="row">
+          <button type="submit">Save config for agents</button>
+          <button class="secondary" type="button" id="test-connection">Test current form</button>
+          <button class="secondary" type="button" id="refresh-traces">Refresh traces</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="stack">
+      <article class="panel stack">
+        <div class="row">
+          <h2>Connection Test</h2>
+          <span class="badge" id="test-label">No test yet</span>
+        </div>
+        <pre id="test-output">Run a connection test after selecting a provider.</pre>
+      </article>
+
+      <article class="panel stack">
+        <div class="row">
+          <h2>Trace Viewer</h2>
+          <span class="badge" id="trace-count-label">No traces loaded</span>
+        </div>
+        <div class="toolbar">
+          <label>Agent
+            <select id="trace-agent-filter">
+              <option value="">All agents</option>
+            </select>
+          </label>
+          <label>Search
+            <input id="trace-search" placeholder="run id, target, model">
+          </label>
+          <label class="check"><input id="trace-auto-refresh" type="checkbox"><span>Auto refresh</span></label>
+        </div>
+        <div class="trace-grid">
+          <div class="trace-list" id="trace-list"></div>
+          <div class="trace-viewer">
+            <div class="row">
+              <div class="row">
+                <button class="tab active" type="button" data-trace-tab="summary">Summary</button>
+                <button class="tab" type="button" data-trace-tab="manifest">Manifest</button>
+                <button class="tab" type="button" data-trace-tab="request">Request</button>
+                <button class="tab" type="button" data-trace-tab="response">Response</button>
+              </div>
+              <span class="badge" id="trace-selection-label">No run selected</span>
+            </div>
+            <div class="trace-detail-grid">
+              <div class="trace-call-list" id="trace-call-list"></div>
+              <pre id="trace-detail">Select a trace run.</pre>
+            </div>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script src="/server-config.js"></script>
+</body>
+</html>

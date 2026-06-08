@@ -205,7 +205,7 @@ def create_coding_graph(client: BaseClient, config: RunnerConfig):
 
     def call_model(state: GraphState) -> dict[str, object]:
         output = client.generate(
-            model="deepseek-v4-pro",
+            model=os.getenv("HIVE_BEE_AGENT_MODEL") or os.getenv("HIVE_AGENT_MODEL") or "deepseek-v4-pro",
             system_prompt=state["system_prompt"],
             user_message=state["user_message"],
             temperature=0.1,
@@ -339,7 +339,7 @@ def build_client(args: argparse.Namespace) -> BaseClient:
     api_key = os.getenv("DEEPSEEK_API_KEY")
     if not api_key:
         raise ValueError("DEEPSEEK_API_KEY is not set in HIVE_WEB/.env or agents/runtime/.env")
-    return DeepSeekClient(api_key=api_key)
+    return DeepSeekClient(api_key=api_key, base_url=os.getenv("DEEPSEEK_API_BASE", "https://api.deepseek.com"))
 
 
 def run_coding_agent_langgraph(
