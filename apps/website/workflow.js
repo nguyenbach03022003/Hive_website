@@ -6,6 +6,7 @@ const state = {
   events: [],
   activeTab: "raw",
 };
+const BACKGROUND_PUBLISH_STAGES = new Set(["auto_publish_queued", "hive_running", "bee_running"]);
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -156,8 +157,6 @@ function renderSummary() {
       { id: "run-doc", label: "Run Doc_Agent" },
       { id: "run-pr", label: "Run PR_Agent", disabled: !item.draft_path },
       { id: "approve", label: "Approve Note", disabled: item.pr_verdict !== "PASS" || !item.synthesis_path || !canApprove() },
-      { id: "run-hive", label: "Run Hive_Agent", disabled: item.current_stage !== "approved" && item.current_stage !== "hive_staged" },
-      { id: "run-bee", label: "Run Bee_Agent", disabled: !["approved", "hive_staged", "published"].includes(item.current_stage) || !canManagePublishing() },
     ];
   actions.innerHTML = buttons.map((button) => `
     <button class="button button-soft" type="button" data-action="${button.id}" ${button.disabled ? "disabled" : ""}>${button.label}</button>
@@ -221,6 +220,7 @@ function verdictBadgeClass(verdict) {
 function stageBadgeClass(stage) {
   const normalized = String(stage || "").toLowerCase();
   if (["approved", "published"].includes(normalized)) return "workflow-badge-ok";
+  if (BACKGROUND_PUBLISH_STAGES.has(normalized)) return "workflow-badge-info";
   if (normalized === "awaiting_approval") return "workflow-badge-info";
   if (["pr_clarify", "review", "clarify"].includes(normalized)) return "workflow-badge-warn";
   return "workflow-badge-neutral";
@@ -529,9 +529,7 @@ async function performAction(action) {
     "run-pr": isOperator()
       ? (state.selectedCase?.question_path ? "Submitting answers..." : "Submitting for PR...")
       : "Running PR_Agent...",
-    "approve": "Approving...",
-    "run-hive": "Running Hive_Agent...",
-    "run-bee": "Running Bee_Agent...",
+    "approve": "Approving and starting background publish...",
   }[action] || `Running ${action}...`;
   setStatus(actionLabel);
   try {
@@ -551,10 +549,18 @@ async function performAction(action) {
       if (payload.case.pr_verdict === "PASS") switchTab("synthesis");
       else if (payload.case.question_path) switchTab("qa");
     }
-    setStatus(isOperator() && action === "run-pr" ? "Submission completed." : `${action} completed.`);
+    setStatus(
+      action === "approve"
+        ? "Approved. Hive_Agent and Bee_Agent are running in background."
+        : (isOperator() && action === "run-pr" ? "Submission completed." : `${action} completed.`),
+    );
   } catch (error) {
     setStatus(error.message, true);
   }
+}
+
+function shouldPollSelectedCase() {
+  return BACKGROUND_PUBLISH_STAGES.has(String(state.selectedCase?.current_stage || "").toLowerCase());
 }
 
 async function createCase(event) {
@@ -652,6 +658,12 @@ async function init() {
   document.getElementById("logout-button").addEventListener("click", logout);
   switchTab(state.activeTab);
   await loadCases();
+  window.setInterval(async () => {
+    if (!state.selectedCaseId || !shouldPollSelectedCase()) return;
+    try {
+      await loadCases(state.selectedCaseId);
+    } catch {}
+  }, 4000);
 }
 
 init().catch((error) => {

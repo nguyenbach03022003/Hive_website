@@ -20,6 +20,7 @@ const SYNTHESIS_DIR = resolve(ROOT, "workspace", "wiki", "synthesis");
 const REPORT_DIR = resolve(ROOT, "workspace", "report");
 const TRACE_DIR = resolve(REPORT_DIR, "agent_traces");
 const TEST_AGENT_DIR = resolve(ROOT, "agents", "runtime");
+const ASK_AGENT_DIR = resolve(ROOT, "agents", "Ask_Agent");
 const BUILD_SCRIPT = resolve(ROOT, "apps", "website", "build-pages.mjs");
 const SCHEMA_PATH = resolve(ROOT, "ops", "schema.sql");
 const LLM_WIKI_PROJECT_ROOT = resolve(ROOT, "workspace", "llm_wiki", "projects", "hive-web");
@@ -32,6 +33,7 @@ const SEARCH_AGENT_MODEL = process.env.SEARCH_AGENT_MODEL || "deepseek-v4-flash"
 const PORT = Number(process.env.PORT || 8014);
 const SESSION_COOKIE = "hive_web_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const backgroundPublishRuns = new Map();
 
 
 function nowIso() {
@@ -413,6 +415,11 @@ async function getOwnedChatSession(sessionId, userId) {
   return row;
 }
 
+async function deleteChatSession(sessionId, userId) {
+  await getOwnedChatSession(sessionId, userId);
+  await execute("delete from chat_sessions where id = ? and user_id = ?", [sessionId, userId]);
+}
+
 async function listChatMessages(sessionId, userId) {
   await getOwnedChatSession(sessionId, userId);
   const rows = await query(
@@ -450,7 +457,11 @@ async function renameChatSessionIfNeeded(sessionId, title) {
 async function askInChatSession(user, sessionId, question) {
   const session = await getOwnedChatSession(sessionId, user.id);
   const history = await listChatMessages(session.id, user.id);
-  const reply = await askKnowledgeAgent(question, history);
+  const reply = await askKnowledgeAgent(question, history, {
+    session_id: session.id,
+    user_id: user.id,
+    user_email: user.email,
+  });
   await appendChatMessage(session.id, "user", question);
   await appendChatMessage(session.id, "assistant", reply.answer, {
     sources: reply.sources,
@@ -783,6 +794,11 @@ async function writeTracePayload(runId, callIndex, phase, payload) {
   await writeFile(resolve(TRACE_DIR, filename), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
 }
 
+async function writeTraceManifest(runId, manifest) {
+  await ensureDir(TRACE_DIR);
+  await writeFile(resolve(TRACE_DIR, `${runId}_manifest.json`), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+}
+
 async function writeBeeTrace({ handoffPath, payload, publishedItem, beePagePath }) {
   await ensureDir(TRACE_DIR);
   const runId = makeTraceRunId("bee_agent");
@@ -796,7 +812,7 @@ async function writeBeeTrace({ handoffPath, payload, publishedItem, beePagePath 
     engine: "workflow_server",
     trace_dir: relative(ROOT, TRACE_DIR).replace(/\\/g, "/"),
   };
-  await writeFile(resolve(TRACE_DIR, `${runId}_manifest.json`), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  await writeTraceManifest(runId, manifest);
 
   await writeTracePayload(runId, 1, "request", {
     run_id: runId,
@@ -834,6 +850,322 @@ async function writeBeeTrace({ handoffPath, payload, publishedItem, beePagePath 
       bee_page_path: beePagePath,
     }, null, 2),
   });
+}
+
+function createAskAgentTraceContext(traceContext = {}) {
+  if (!traceContext) return null;
+  const sessionId = traceContext.session_id || traceContext.sessionId || "";
+  const targetFile = String(traceContext.target_file || traceContext.targetFile || (sessionId ? `ask-agent/session-${sessionId}` : "ask-agent/standalone"));
+  const startedAt = nowIso();
+  return {
+    runId: makeTraceRunId("ask_agent"),
+    startedAt,
+    callIndex: 1,
+    targetFile,
+    sessionId,
+    userEmail: traceContext.user_email || traceContext.userEmail || "",
+    userId: traceContext.user_id || traceContext.userId || "",
+  };
+}
+
+async function writeAskAgentTraceManifest(trace) {
+  if (!trace) return;
+  try {
+    await writeTraceManifest(trace.runId, {
+      run_id: trace.runId,
+      started_at_utc: trace.startedAt,
+      agent: "ask_agent",
+      target_file: trace.targetFile,
+      mode: "live",
+      engine: "workflow_server",
+      trace_dir: relative(ROOT, TRACE_DIR).replace(/\\/g, "/"),
+      session_id: trace.sessionId || undefined,
+      user_id: trace.userId || undefined,
+      user_email: trace.userEmail || undefined,
+    });
+  } catch (error) {
+    console.warn(`Ask Agent trace manifest failed: ${error.message}`);
+  }
+}
+
+async function writeAskAgentTracePayload(trace, phase, payload) {
+  if (!trace) return;
+  try {
+    await writeTracePayload(trace.runId, Number(payload?.call_index || trace.callIndex || 1), phase, payload);
+  } catch (error) {
+    console.warn(`Ask Agent ${phase} trace failed: ${error.message}`);
+  }
+}
+
+function askAgentTraceBase(trace, timestamp) {
+  return {
+    run_id: trace?.runId,
+    call_index: trace?.callIndex,
+    timestamp_utc: timestamp,
+    agent: "ask_agent",
+    target_file: trace?.targetFile || "",
+    mode: "live",
+    engine: "workflow_server",
+    model: SEARCH_AGENT_MODEL,
+    temperature: 0.1,
+    session_id: trace?.sessionId || undefined,
+    user_email: trace?.userEmail || undefined,
+  };
+}
+
+async function writeAskAgentTraceResponse(trace, { responseText, sources = [], rawResponse, retrievalPlan, searchRuns, rejectedSources, callIndex } = {}) {
+  const finishedAt = nowIso();
+  const payload = {
+    ...askAgentTraceBase({ ...trace, callIndex: callIndex || trace?.callIndex || 1 }, finishedAt),
+    phase: "response",
+    duration_ms: Math.max(0, Date.parse(finishedAt) - Date.parse(trace?.startedAt || finishedAt)),
+    response_text: String(responseText || ""),
+    sources,
+    retrieval_mode: "llm_wiki",
+  };
+  if (rawResponse !== undefined) payload.raw_response = rawResponse;
+  if (retrievalPlan !== undefined) payload.retrieval_plan = retrievalPlan;
+  if (searchRuns !== undefined) payload.search_runs = searchRuns;
+  if (rejectedSources !== undefined) payload.rejected_sources = rejectedSources;
+  await writeAskAgentTracePayload(trace, "response", payload);
+}
+
+async function readOptionalText(path) {
+  try {
+    return await readFile(path, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+async function buildAskAgentHarnessPrompt() {
+  const [claudeMd, toolsMd, configYaml] = await Promise.all([
+    readOptionalText(resolve(ASK_AGENT_DIR, "Claude.md")),
+    readOptionalText(resolve(ASK_AGENT_DIR, "tools.md")),
+    readOptionalText(resolve(ASK_AGENT_DIR, "config.yaml")),
+  ]);
+  return [
+    claudeMd || "You are Ask_Agent, the HIVE_WEB knowledge assistant. Use tools before answering factual questions.",
+    "RUNTIME CONFIG:",
+    configYaml || "[no config file found]",
+    "AVAILABLE TOOLS:",
+    toolsMd || "[tool definitions are provided by the API request]",
+    "Host rule: answer only from tool results. If no tool result supports the answer, say the knowledge base does not contain enough information.",
+  ].join("\n\n");
+}
+
+function askAgentToolDefinitions() {
+  return [
+    {
+      type: "function",
+      function: {
+        name: "search_llm_wiki",
+        description: "Search the local HIVE_WEB llm_wiki project for relevant markdown pages.",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Focused search query. Prefer entity names, project names, chip names, or key concepts." },
+            top_k: { type: "integer", description: "Maximum results to return, from 1 to 8.", minimum: 1, maximum: 8 },
+          },
+          required: ["query"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "read_llm_wiki_page",
+        description: "Read one llm_wiki markdown page returned by search_llm_wiki.",
+        parameters: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Path returned by search_llm_wiki." },
+          },
+          required: ["path"],
+        },
+      },
+    },
+  ];
+}
+
+function sourceForAnswer(source, sourceIndex) {
+  return {
+    source_index: sourceIndex,
+    slug: source.slug,
+    title: source.title,
+    type: source.type,
+    project: source.project,
+    chip: source.chip,
+    status: source.status,
+    path: source.source_path,
+    source_path: source.source_path,
+    summary: source.summary,
+    excerpt: source.excerpt,
+  };
+}
+
+async function readLlmWikiPageByToolPath(pathValue) {
+  const rawPath = String(pathValue || "").replaceAll("\\", "/").trim();
+  if (!rawPath) throw Object.assign(new Error("path is required"), { status: 400 });
+  let absolutePath;
+  if (rawPath.startsWith("workspace/llm_wiki/projects/hive-web/")) {
+    absolutePath = resolve(ROOT, rawPath);
+  } else {
+    absolutePath = resolve(LLM_WIKI_PROJECT_ROOT, rawPath);
+  }
+  if (!ensureWithinRoot(absolutePath, LLM_WIKI_PROJECT_ROOT) || !await fileExists(absolutePath)) {
+    throw Object.assign(new Error(`llm_wiki page not found: ${rawPath}`), { status: 404 });
+  }
+  const page = await loadLlmWikiPageByAbsolutePath(absolutePath);
+  const source = {
+    slug: slugify(page.title),
+    title: page.title,
+    type: page.type,
+    project: page.project,
+    chip: page.chip,
+    status: page.status,
+    source_path: page.relativePath,
+    summary: page.summary,
+    excerpt: buildExcerpt(page.body, 2000),
+    body_excerpt: buildExcerpt(page.body, 6000),
+    links: page.links,
+  };
+  return source;
+}
+
+async function executeAskAgentToolCall(toolCall, sourceMap) {
+  const name = toolCall?.function?.name || "";
+  let args = {};
+  try {
+    args = JSON.parse(toolCall?.function?.arguments || "{}");
+  } catch {
+    return { ok: false, error: "Invalid tool JSON arguments" };
+  }
+
+  if (name === "search_llm_wiki") {
+    const queryText = String(args.query || "").trim();
+    const topK = Math.max(1, Math.min(8, Number(args.top_k || 5)));
+    if (!queryText) return { ok: false, error: "query is required" };
+    const results = await searchLlmWikiPages(queryText, topK);
+    const mapped = results.map((source) => {
+      const key = source.source_path || source.slug || source.title;
+      if (!sourceMap.has(key)) sourceMap.set(key, { ...source, source_index: sourceMap.size + 1 });
+      return sourceForAnswer(sourceMap.get(key), sourceMap.get(key).source_index);
+    });
+    return { ok: true, tool: name, query: queryText, results: mapped };
+  }
+
+  if (name === "read_llm_wiki_page") {
+    try {
+      const source = await readLlmWikiPageByToolPath(args.path);
+      const key = source.source_path || source.slug || source.title;
+      if (!sourceMap.has(key)) sourceMap.set(key, { ...source, source_index: sourceMap.size + 1 });
+      const indexed = sourceMap.get(key);
+      return {
+        ok: true,
+        tool: name,
+        page: {
+          ...sourceForAnswer(indexed, indexed.source_index),
+          body_excerpt: source.body_excerpt,
+          links: source.links,
+        },
+      };
+    } catch (error) {
+      return { ok: false, tool: name, error: error.message || "read failed" };
+    }
+  }
+
+  return { ok: false, error: `Unknown Ask_Agent tool: ${name}` };
+}
+
+async function executeTracedAskAgentToolCall({ trace, callIndex, toolCall, sourceMap }) {
+  const startedAt = nowIso();
+  const name = toolCall?.function?.name || "";
+  const rawArguments = toolCall?.function?.arguments || "{}";
+  await writeAskAgentTracePayload(trace, "request", {
+    ...askAgentTraceBase({ ...trace, callIndex }, startedAt),
+    phase: "request",
+    model: "host_tool",
+    temperature: 0,
+    system_prompt: "Host executes an Ask_Agent tool requested by the model.",
+    user_message: JSON.stringify({
+      tool_call_id: toolCall?.id || "",
+      tool: name,
+      arguments: rawArguments,
+    }, null, 2),
+  });
+
+  let result;
+  try {
+    result = await executeAskAgentToolCall(toolCall, sourceMap);
+  } catch (error) {
+    result = { ok: false, tool: name, error: error.message || "tool execution failed" };
+  }
+
+  await writeAskAgentTracePayload(trace, "response", {
+    ...askAgentTraceBase({ ...trace, callIndex }, nowIso()),
+    phase: "response",
+    model: "host_tool",
+    temperature: 0,
+    duration_ms: Math.max(0, Date.now() - Date.parse(startedAt)),
+    response_text: JSON.stringify(result, null, 2),
+    tool_call_id: toolCall?.id || "",
+    tool_name: name,
+  });
+  return result;
+}
+
+async function callAskAgentModel({ trace, callIndex, messages, tools, toolChoice = "auto" }) {
+  const startedAt = nowIso();
+  const requestBody = {
+    model: SEARCH_AGENT_MODEL,
+    temperature: 0.1,
+    messages,
+  };
+  if (tools?.length) {
+    requestBody.tools = tools;
+    requestBody.tool_choice = toolChoice;
+  }
+
+  await writeAskAgentTracePayload(trace, "request", {
+    ...askAgentTraceBase({ ...trace, callIndex }, startedAt),
+    phase: "request",
+    system_prompt: messages.find((message) => message.role === "system")?.content || "",
+    user_message: JSON.stringify(messages.filter((message) => message.role !== "system"), null, 2),
+    tools: tools || [],
+  });
+
+  const response = await fetch(`${DEEPSEEK_API_BASE}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${DEEPSEEK_API_KEY}`,
+    },
+    body: JSON.stringify(requestBody),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => "");
+    await writeAskAgentTracePayload(trace, "response", {
+      ...askAgentTraceBase({ ...trace, callIndex }, nowIso()),
+      phase: "response",
+      duration_ms: Math.max(0, Date.now() - Date.parse(startedAt)),
+      response_text: `ERROR: DeepSeek API failed: ${response.status}${errorText ? `\n${errorText}` : ""}`,
+    });
+    throw Object.assign(new Error(`DeepSeek API failed: ${response.status}`), { status: 502 });
+  }
+
+  const payload = await response.json();
+  const message = payload?.choices?.[0]?.message || {};
+  await writeAskAgentTracePayload(trace, "response", {
+    ...askAgentTraceBase({ ...trace, callIndex }, nowIso()),
+    phase: "response",
+    duration_ms: Math.max(0, Date.now() - Date.parse(startedAt)),
+    response_text: String(message.content || ""),
+    tool_calls: message.tool_calls || [],
+    raw_response: payload,
+  });
+  return { payload, message };
 }
 
 async function readTrackedFile(repoRelativePath) {
@@ -987,6 +1319,30 @@ async function readAgentTraces(caseItem, limit = 6) {
   }
 }
 
+async function readAllAgentTraces() {
+  try {
+    const entries = await readdir(TRACE_DIR);
+    const manifestFiles = entries
+      .filter((name) => name.endsWith("_manifest.json"))
+      .sort((left, right) => right.localeCompare(left));
+    const runs = [];
+    for (const name of manifestFiles) {
+      const manifest = JSON.parse(await readFile(resolve(TRACE_DIR, name), "utf8"));
+      const runId = String(manifest.run_id || "");
+      if (!runId) continue;
+      runs.push({
+        run_id: runId,
+        manifest,
+        calls: await readTraceRun(runId),
+        started_at_utc: manifest.started_at_utc || "",
+      });
+    }
+    return runs;
+  } catch {
+    return [];
+  }
+}
+
 function summarizeExec(result) {
   const stdout = String(result.stdout || "").trim();
   const stderr = String(result.stderr || "").trim();
@@ -1103,9 +1459,50 @@ async function approve(caseId, actor) {
   let caseRow = await getCase(caseId);
   if (caseRow.pr_verdict !== "PASS") throw Object.assign(new Error("Draft is not ready for approval"), { status: 409 });
   if (!caseRow.synthesis_path) throw Object.assign(new Error("Approved note is missing"), { status: 409 });
-  caseRow = await updateCase(caseId, { current_stage: "approved", approval_status: "approved", last_error: "" });
+  caseRow = await updateCase(caseId, { current_stage: "auto_publish_queued", approval_status: "approved", last_error: "" });
   await createEvent(caseId, actor.email, "approval", `Approved note for Hive_Agent handoff: ${caseRow.synthesis_path}`);
+  queueBackgroundPublish(caseId, actor);
   return caseRow;
+}
+
+function hasBackgroundPublish(caseId) {
+  return backgroundPublishRuns.has(Number(caseId));
+}
+
+function queueBackgroundPublish(caseId, actor) {
+  const normalizedCaseId = Number(caseId);
+  if (backgroundPublishRuns.has(normalizedCaseId)) return false;
+  const run = (async () => {
+    await createEvent(normalizedCaseId, actor.email, "auto_publish", "Background Hive_Agent + Bee_Agent run queued after approval");
+    try {
+      await updateCase(normalizedCaseId, { current_stage: "hive_running", last_error: "" });
+      await createEvent(normalizedCaseId, actor.email, "hive_agent", "Background Hive_Agent execution started");
+      await runHive(normalizedCaseId, actor);
+      await updateCase(normalizedCaseId, { current_stage: "bee_running", last_error: "" });
+      await createEvent(normalizedCaseId, actor.email, "bee_agent", "Background Bee_Agent execution started");
+      await runBee(normalizedCaseId, actor);
+      await createEvent(normalizedCaseId, actor.email, "auto_publish", "Background publish completed");
+    } catch (error) {
+      const caseRow = await getCase(normalizedCaseId).catch(() => null);
+      const fallbackStage = caseRow?.handoff_path ? "hive_staged" : "approved";
+      await updateCase(normalizedCaseId, {
+        current_stage: caseRow?.current_stage && caseRow.current_stage !== "hive_running" && caseRow.current_stage !== "bee_running"
+          ? caseRow.current_stage
+          : fallbackStage,
+        last_error: error.message || "Background publish failed",
+      }).catch(() => {});
+      await createEvent(
+        normalizedCaseId,
+        actor.email,
+        "auto_publish_error",
+        String(error?.stack || error?.message || error || "Background publish failed"),
+      ).catch(() => {});
+    } finally {
+      backgroundPublishRuns.delete(normalizedCaseId);
+    }
+  })();
+  backgroundPublishRuns.set(normalizedCaseId, run);
+  return true;
 }
 
 async function callLlmWikiApi(path, options = {}) {
@@ -1269,7 +1666,7 @@ async function searchLlmWikiPages(queryText, limit = 5) {
   return pages;
 }
 
-async function askKnowledgeAgent(question, history = []) {
+async function askKnowledgeAgent(question, history = [], traceContext = null) {
   const trimmedQuestion = String(question || "").trim();
   if (!trimmedQuestion) {
     throw Object.assign(new Error("Question is required"), { status: 400 });
@@ -1277,80 +1674,122 @@ async function askKnowledgeAgent(question, history = []) {
   if (!DEEPSEEK_API_KEY) {
     throw Object.assign(new Error("DEEPSEEK_API_KEY is not configured"), { status: 503 });
   }
-
+  const trace = createAskAgentTraceContext(traceContext);
   const recentHistory = Array.isArray(history)
     ? history
       .filter((entry) => entry && typeof entry.content === "string" && typeof entry.role === "string")
       .slice(-8)
     : [];
-  const retrievalQuery = [...recentHistory.filter((entry) => entry.role === "user").map((entry) => entry.content), trimmedQuestion]
-    .join("\n")
-    .trim();
-
-  const sources = await searchLlmWikiPages(retrievalQuery || trimmedQuestion, 5);
-  if (!sources.length) {
-    return {
-      answer: "No matching llm_wiki context was found for that question.",
-      sources: [],
-      model: SEARCH_AGENT_MODEL,
-      retrieval_mode: "llm_wiki",
-    };
-  }
-
-  const contextBlocks = sources.map((source, index) => [
-    `[Source ${index + 1}]`,
-    `Title: ${source.title}`,
-    `Type: ${source.type || ""}`,
-    `Project: ${source.project || ""}`,
-    `Chip: ${source.chip || ""}`,
-    `Path: ${source.source_path}`,
-    `Summary: ${source.summary || ""}`,
-    `Excerpt: ${source.excerpt || ""}`,
-  ].join("\n")).join("\n\n");
 
   const conversationBlock = recentHistory.length
     ? recentHistory.map((entry) => `${entry.role === "assistant" ? "Assistant" : "User"}: ${entry.content}`).join("\n\n")
     : "";
-
-  const response = await fetch(`${DEEPSEEK_API_BASE}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${DEEPSEEK_API_KEY}`,
+  const systemPrompt = await buildAskAgentHarnessPrompt();
+  const tools = askAgentToolDefinitions();
+  const messages = [
+    { role: "system", content: systemPrompt },
+    {
+      role: "user",
+      content: [
+        conversationBlock ? `Recent conversation:\n${conversationBlock}` : "",
+        `Question:\n${trimmedQuestion}`,
+        "Use the available tools before answering. For entity/project questions, search the entity name first, then read the strongest page.",
+      ].filter(Boolean).join("\n\n"),
     },
-    body: JSON.stringify({
-      model: SEARCH_AGENT_MODEL,
-      temperature: 0.1,
-      messages: [
-        {
-          role: "system",
-          content: [
-            "You answer user questions using only retrieved llm_wiki context.",
-            "Do not invent facts outside the provided sources.",
-            "If the sources are insufficient, say that directly.",
-            "Cite sources inline as [Source N] and keep the answer concise.",
-          ].join(" "),
-        },
-        {
+  ];
+  const sourceMap = new Map();
+  const toolRuns = [];
+  let finalMessage = null;
+  let nextCallIndex = 1;
+  await writeAskAgentTraceManifest(trace);
+
+  for (let turn = 1; turn <= 4; turn += 1) {
+    const modelCallIndex = nextCallIndex;
+    nextCallIndex += 1;
+    const { message } = await callAskAgentModel({
+      trace,
+      callIndex: modelCallIndex,
+      messages,
+      tools,
+      toolChoice: "auto",
+    });
+    const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+    messages.push({
+      role: "assistant",
+      content: message.content || "",
+      ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+    });
+    if (!toolCalls.length) {
+      if (!sourceMap.size && turn < 4) {
+        messages.push({
           role: "user",
-          content: [
-            conversationBlock ? `Recent conversation:\n${conversationBlock}` : "",
-            `Question:\n${trimmedQuestion}`,
-            `Retrieved llm_wiki context:\n\n${contextBlocks}`,
-          ].filter(Boolean).join("\n\n"),
-        },
-      ],
-    }),
-  });
-  if (!response.ok) {
-    throw Object.assign(new Error(`DeepSeek API failed: ${response.status}`), { status: 502 });
+          content: "You have not used any Ask_Agent tools yet. Call search_llm_wiki before answering.",
+        });
+        continue;
+      }
+      finalMessage = message;
+      break;
+    }
+    for (const toolCall of toolCalls) {
+      const toolCallIndex = nextCallIndex;
+      nextCallIndex += 1;
+      const result = await executeTracedAskAgentToolCall({
+        trace,
+        callIndex: toolCallIndex,
+        toolCall,
+        sourceMap,
+      });
+      toolRuns.push({
+        id: toolCall.id,
+        name: toolCall?.function?.name || "",
+        arguments: toolCall?.function?.arguments || "{}",
+        result,
+        trace_call_index: toolCallIndex,
+      });
+      messages.push({
+        role: "tool",
+        tool_call_id: toolCall.id,
+        content: JSON.stringify(result),
+      });
+    }
   }
 
-  const payload = await response.json();
-  const answer = String(payload?.choices?.[0]?.message?.content || "").trim();
+  if (!finalMessage) {
+    messages.push({
+      role: "user",
+      content: "Stop calling tools and provide the final answer from the tool results already returned. If the evidence is insufficient, say so.",
+    });
+    const modelCallIndex = nextCallIndex;
+    nextCallIndex += 1;
+    const { message } = await callAskAgentModel({
+      trace,
+      callIndex: modelCallIndex,
+      messages,
+      tools: [],
+      toolChoice: "none",
+    });
+    finalMessage = message;
+  }
+
+  const sources = [...sourceMap.values()]
+    .sort((left, right) => left.source_index - right.source_index)
+    .map((source) => sourceForAnswer(source, source.source_index));
+  const answer = String(finalMessage?.content || "").trim();
   if (!answer) {
+    await writeAskAgentTraceResponse(trace, {
+      responseText: "ERROR: Search agent returned an empty answer",
+      sources,
+      searchRuns: toolRuns,
+      callIndex: nextCallIndex,
+    });
     throw Object.assign(new Error("Search agent returned an empty answer"), { status: 502 });
   }
+  await writeAskAgentTraceResponse(trace, {
+    responseText: answer,
+    sources,
+    searchRuns: toolRuns,
+    callIndex: nextCallIndex,
+  });
 
   return {
     answer,
@@ -1555,7 +1994,7 @@ function sendJson(response, status, payload, extraHeaders = {}) {
     "Access-Control-Allow-Origin": process.env.CORS_ORIGIN || "*",
     "Access-Control-Allow-Credentials": "true",
     "Access-Control-Allow-Headers": "Content-Type",
-    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS",
     ...extraHeaders,
   });
   response.end(body);
@@ -1576,7 +2015,7 @@ async function handle(request, response) {
         "Access-Control-Allow-Origin": process.env.CORS_ORIGIN || "*",
         "Access-Control-Allow-Credentials": "true",
         "Access-Control-Allow-Headers": "Content-Type",
-        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+        "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS",
       });
       response.end();
       return;
@@ -1584,6 +2023,15 @@ async function handle(request, response) {
 
     if (request.method === "GET" && pathname === "/api/health") {
       sendJson(response, 200, { ok: true, service: "workflow_server", time: nowIso() });
+      return;
+    }
+    if (request.method === "GET" && pathname === "/api/traces") {
+      await requireUser(request);
+      sendJson(response, 200, {
+        generated_at_utc: nowIso(),
+        trace_dir: relative(ROOT, TRACE_DIR).replace(/\\/g, "/"),
+        runs: await readAllAgentTraces(),
+      });
       return;
     }
     if (request.method === "GET" && pathname === "/api/knowledge") {
@@ -1596,7 +2044,11 @@ async function handle(request, response) {
     }
     if (request.method === "POST" && pathname === "/api/knowledge/ask") {
       const body = await readJson(request);
-      sendJson(response, 200, await askKnowledgeAgent(body.question));
+      const user = await getSessionUser(request);
+      sendJson(response, 200, await askKnowledgeAgent(body.question, [], {
+        user_id: user?.id || "",
+        user_email: user?.email || "",
+      }));
       return;
     }
     if (request.method === "GET" && pathname === "/api/chat/sessions") {
@@ -1699,11 +2151,13 @@ async function handle(request, response) {
       }
       if (request.method === "POST" && action === "run-hive") {
         const user = await requireRole(request, "senior");
+        if (hasBackgroundPublish(caseId)) throw Object.assign(new Error("Background publish is already running for this case"), { status: 409 });
         sendJson(response, 200, { case: await caseToJson(await runHive(caseId, user), true) });
         return;
       }
       if (request.method === "POST" && action === "run-bee") {
         const user = await requireRole(request, "senior");
+        if (hasBackgroundPublish(caseId)) throw Object.assign(new Error("Background publish is already running for this case"), { status: 409 });
         sendJson(response, 200, { case: await caseToJson(await runBee(caseId, user), true) });
         return;
       }
@@ -1723,6 +2177,11 @@ async function handle(request, response) {
             last_message_at: session.updated_at,
           }),
         });
+        return;
+      }
+      if (request.method === "DELETE" && !isMessagesRoute) {
+        await deleteChatSession(sessionId, user.id);
+        sendJson(response, 200, { ok: true });
         return;
       }
       if (request.method === "GET" && isMessagesRoute) {

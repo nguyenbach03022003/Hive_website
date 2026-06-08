@@ -85,14 +85,32 @@ function renderSessions() {
     return;
   }
   list.innerHTML = state.sessions.map((session) => `
-    <button class="agent-session${session.id === state.activeSessionId ? " is-active" : ""}" type="button" data-session-id="${session.id}">
-      <strong>${escapeHtml(session.title || `Session ${session.id}`)}</strong>
-      <span>${escapeHtml(`${session.message_count || 0} messages`)}</span>
-      <span>${escapeHtml(formatDateTime(session.updated_at || session.last_message_at || session.created_at))}</span>
-    </button>
+    <div class="agent-session${session.id === state.activeSessionId ? " is-active" : ""}">
+      <button class="agent-session-select" type="button" data-session-id="${session.id}">
+        <strong>${escapeHtml(session.title || `Session ${session.id}`)}</strong>
+        <span>${escapeHtml(`${session.message_count || 0} messages`)}</span>
+        <span>${escapeHtml(formatDateTime(session.updated_at || session.last_message_at || session.created_at))}</span>
+      </button>
+      <button class="agent-session-delete" type="button" data-delete-session-id="${session.id}" aria-label="Delete ${escapeHtml(session.title || `Session ${session.id}`)}">Delete</button>
+    </div>
   `).join("");
-  list.querySelectorAll("[data-session-id]").forEach((button) => {
-    button.addEventListener("click", () => selectSession(Number(button.dataset.sessionId)));
+}
+
+function setupSessionListEvents() {
+  const list = document.getElementById("agent-session-list");
+  if (!list) return;
+  list.addEventListener("click", (event) => {
+    const deleteButton = event.target.closest("[data-delete-session-id]");
+    if (deleteButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      deleteSession(Number(deleteButton.dataset.deleteSessionId));
+      return;
+    }
+    const selectButton = event.target.closest("[data-session-id]");
+    if (selectButton) {
+      selectSession(Number(selectButton.dataset.sessionId));
+    }
   });
 }
 
@@ -175,6 +193,31 @@ async function ensureSession() {
   return state.activeSessionId;
 }
 
+async function deleteSession(sessionId) {
+  if (!sessionId) return;
+  const session = state.sessions.find((item) => item.id === sessionId);
+  const label = session?.title || `Session ${sessionId}`;
+  if (!window.confirm(`Delete "${label}" and its messages?`)) return;
+  try {
+    setBusy(true);
+    await api(`/api/chat/sessions/${sessionId}`, { method: "DELETE" });
+    if (state.activeSessionId === sessionId) {
+      state.activeSessionId = null;
+      state.messages = [];
+    }
+    await loadSessions(null);
+    if (state.activeSessionId) {
+      await selectSession(state.activeSessionId);
+    } else {
+      renderMessages();
+    }
+  } catch (error) {
+    setStatus(error.message, true);
+  } finally {
+    setBusy(false);
+  }
+}
+
 async function submitQuestion(event) {
   event.preventDefault();
   const textarea = document.getElementById("agent-question");
@@ -182,7 +225,7 @@ async function submitQuestion(event) {
   if (!question || state.busy) return;
   try {
     setBusy(true);
-    setStatus("Searching llm_wiki and saving to session...");
+    setStatus("Ask Agent is using llm_wiki tools and saving to session...");
     const sessionId = await ensureSession();
     const payload = await api(`/api/chat/sessions/${sessionId}/messages`, {
       method: "POST",
@@ -215,6 +258,7 @@ async function init() {
   }
   state.user = session.user;
   renderUser();
+  setupSessionListEvents();
   document.getElementById("agent-form").addEventListener("submit", submitQuestion);
   document.getElementById("new-chat-button").addEventListener("click", createSession);
   document.getElementById("agent-logout").addEventListener("click", logout);

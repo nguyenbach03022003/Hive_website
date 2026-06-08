@@ -319,6 +319,67 @@ function buildLinkIndex(items) {
   return index;
 }
 
+function extractWikiLinks(markdown = "") {
+  const matches = String(markdown || "").match(/\[\[([^[\]]+)\]\]/g) || [];
+  return [...new Set(matches.map((entry) => entry.slice(2, -2).trim()).filter(Boolean))];
+}
+
+function relatedItemsFor(item, items, limit = 6) {
+  const itemTags = new Set(allTags(item).map((tag) => String(tag).toLowerCase()));
+  const itemLinks = new Set(extractWikiLinks(item.body || "").map((entry) => entry.toLowerCase()));
+  const itemProject = String(item.project || "").trim().toLowerCase();
+  const itemChip = String(item.chip || "").trim().toLowerCase();
+
+  return items
+    .filter((entry) => entry.slug !== item.slug)
+    .map((entry) => {
+      let score = 0;
+      if (itemProject && String(entry.project || "").trim().toLowerCase() === itemProject) score += 4;
+      if (itemChip && String(entry.chip || "").trim().toLowerCase() === itemChip) score += 4;
+
+      const entryTags = allTags(entry).map((tag) => String(tag).toLowerCase());
+      for (const tag of entryTags) {
+        if (itemTags.has(tag)) score += 2;
+      }
+
+      const entryTitle = deriveDisplayTitle(entry).toLowerCase();
+      const entrySlug = String(entry.slug || "").toLowerCase();
+      if (itemLinks.has(entryTitle) || itemLinks.has(entrySlug)) score += 5;
+
+      return { entry, score };
+    })
+    .filter((candidate) => candidate.score > 0)
+    .sort((left, right) => right.score - left.score || String(left.entry.title || "").localeCompare(String(right.entry.title || "")))
+    .slice(0, limit)
+    .map((candidate) => candidate.entry);
+}
+
+function formatUpdatedAt(value) {
+  const normalized = String(value || "").trim();
+  if (!normalized) return "";
+  if (/^\d{4}-\d{2}-\d{2}T/.test(normalized)) {
+    return normalized.replace("T", " ").replace(/\.\d+Z?$/, "");
+  }
+  const parsed = new Date(normalized);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toLocaleString("en-US", {
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+  }
+  return normalized;
+}
+
+function renderTagChips(tags = []) {
+  if (!tags.length) return "";
+  return `<div class="tags">${tags.map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</div>`;
+}
+
 function knowledgeNav(items, currentSlug) {
   return items.map((entry, index) => {
     const active = entry.slug === currentSlug ? ' class="is-active"' : "";
@@ -349,14 +410,26 @@ function parseTags(tagsValue) {
   return [];
 }
 
+function allTags(item) {
+  const values = [item.type, ...parseTags(item.tags_json)].filter(Boolean);
+  return [...new Set(values.map((tag) => String(tag).trim()).filter(Boolean))];
+}
+
+function itemLabel(item) {
+  return item.project || item.chip || allTags(item)[0] || "knowledge";
+}
+
 function renderPage(item, items) {
   const linkIndex = buildLinkIndex(items);
   const displayTitle = deriveDisplayTitle(item);
   const displaySummary = deriveDisplaySummary(item);
   const displayBody = stripSourceWrapper(item.body || "");
-  const tags = parseTags(item.tags_json).map((tag) => `<span>${escapeHtml(tag)}</span>`).join("");
+  const parsedTags = allTags(item);
+  const tags = renderTagChips(parsedTags);
   const currentIndex = Math.max(0, items.findIndex((entry) => entry.slug === item.slug));
   const wordCount = String(displayBody.trim().split(/\s+/).filter(Boolean).length);
+  const relatedItems = relatedItemsFor(item, items);
+  const headings = collectHeadings(displayBody).filter((heading) => heading.level === 2).slice(0, 5);
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -413,10 +486,11 @@ function renderPage(item, items) {
         <h1 class="wiki__title">${escapeHtml(displayTitle)}</h1>
         <p class="wiki__subtitle">${escapeHtml(displaySummary)}</p>
         <div class="wiki__meta">
-          <span><strong>${escapeHtml(item.type || "note")}</strong> | ${escapeHtml(item.status || "draft")}</span>
+          <span>Status: <strong>${escapeHtml(item.status || "draft")}</strong></span>
           <span><strong>${wordCount}</strong> words</span>
           ${item.project ? `<span>Project: <strong>${escapeHtml(item.project)}</strong></span>` : ""}
           ${item.chip ? `<span>Chip: <strong>${escapeHtml(item.chip)}</strong></span>` : ""}
+          ${item.updated_at ? `<span>Updated: <strong>${escapeHtml(formatUpdatedAt(item.updated_at))}</strong></span>` : ""}
         </div>
         <div class="wiki__actions">
           <a class="btn btn--primary" href="/#library">All Knowledge</a>
@@ -427,12 +501,40 @@ function renderPage(item, items) {
       <aside class="exec-summary">
         <div class="exec-summary__label">Synthesis summary</div>
         <p>${escapeHtml(displaySummary || "No summary is stored for this record yet.")}</p>
-        <div class="tags">${tags}</div>
+        ${tags}
+      </aside>
+
+      <aside class="exec-summary">
+        <div class="exec-summary__label">Technical context</div>
+        <div class="wiki__meta">
+          ${item.project ? `<span><strong>Project</strong> | ${escapeHtml(item.project)}</span>` : ""}
+          ${item.chip ? `<span><strong>Chip</strong> | ${escapeHtml(item.chip)}</span>` : ""}
+          ${item.status ? `<span><strong>Status</strong> | ${escapeHtml(item.status)}</span>` : ""}
+          ${item.source_path ? `<span><strong>Source</strong> | ${escapeHtml(item.source_path)}</span>` : ""}
+        </div>
+        ${headings.length ? `
+          <div class="exec-summary__label" style="margin-top:14px;">Key sections</div>
+          <div class="tags">${headings.map((heading) => `<a class="btn btn--muted" href="#${heading.id}">${escapeHtml(heading.title)}</a>`).join("")}</div>
+        ` : ""}
       </aside>
 
       <article class="prose">
         ${markdownToArticleHtml(displayBody, linkIndex)}
       </article>
+
+      ${relatedItems.length ? `
+        <section class="exec-summary">
+          <div class="exec-summary__label">Related knowledge</div>
+          <div class="board-items">
+            ${relatedItems.map((entry) => `
+              <a class="board-item" href="/knowledge/${encodeURIComponent(entry.slug)}/">
+                <strong>${escapeHtml(deriveDisplayTitle(entry))}</strong>
+                <span>${escapeHtml(itemLabel(entry))}</span>
+              </a>
+            `).join("")}
+          </div>
+        </section>
+      ` : ""}
     </main>
 
     <aside class="wiki__right">

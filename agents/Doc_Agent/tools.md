@@ -14,10 +14,14 @@ The environment must load `config.yaml` before any runtime path is resolved.
   - `paths.wiki_search_roots`
   - `messages.completion_template`
 
-## 1. get_current_date
-- **Purpose:** Return the current system date.
+## 1. get_current_datetime
+- **Purpose:** Return the current system time snapshot.
 - **Usage:** Call at the start of **Step 1 - Ingest** if the raw source does not contain a creation date.
-- **Output format:** `YYYY-MM-DD`
+- **Output format:**
+  - `current_date`: `YYYY-MM-DD`
+  - `current_time_local`: ISO-8601 local timestamp
+  - `current_time_utc`: ISO-8601 UTC timestamp
+  - `current_timezone`: local timezone label
 
 ## 2. search_wiki
 - **Purpose:** Search across the directories listed in `paths.wiki_search_roots`.

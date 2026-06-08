@@ -1,4 +1,5 @@
 version: 3
+model: "deepseek-v4-pro"
 
 roots:
   hive_root: "agents"

@@ -483,7 +483,7 @@ def _launch_legacy_trace_gui(trace_dir: Path, poll_interval: float) -> int:
     search_entry.grid(row=0, column=1, padx=(6, 12), sticky="ew")
 
     ttk.Label(toolbar, text="Agent").grid(row=0, column=2, sticky="w")
-    agent_combo = ttk.Combobox(toolbar, textvariable=agent_var, values=("All", "doc", "pr", "hive", "hive_agent", "code", "coding_agent", "bee_agent"), state="readonly", width=16)
+    agent_combo = ttk.Combobox(toolbar, textvariable=agent_var, values=("All", "doc", "pr", "hive", "hive_agent", "code", "coding_agent", "bee_agent", "ask_agent"), state="readonly", width=16)
     agent_combo.grid(row=0, column=3, padx=(6, 12), sticky="w")
 
     ttk.Label(toolbar, text="Scope").grid(row=0, column=4, sticky="w")

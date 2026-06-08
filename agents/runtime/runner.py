@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -273,6 +274,19 @@ def infer_vendor_family(chip: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def current_time_snapshot(today: str | None = None) -> str:
+    local_now = dt.datetime.now().astimezone()
+    utc_now = dt.datetime.now(dt.UTC)
+    date_value = today or local_now.strftime("%Y-%m-%d")
+    return (
+        f"- get_current_datetime:\n"
+        f"  current_date: {date_value}\n"
+        f"  current_time_local: {local_now.isoformat()}\n"
+        f"  current_time_utc: {utc_now.isoformat()}\n"
+        f"  current_timezone: {local_now.tzname() or '[unknown]'}"
+    )
+
+
 def build_doc_tool_outputs(config: RunnerConfig, raw_note_path: Path, raw_content: str, today: str) -> str:
     config_text = read_file(config.doc_agent_dir / "config.yaml") or ""
     wiki_roots = extract_config_list(config_text, "wiki_search_roots")
@@ -319,7 +333,7 @@ def build_doc_tool_outputs(config: RunnerConfig, raw_note_path: Path, raw_conten
     stack_excerpt = stack_content[:1200].strip() if stack_content else "[stack.md NOT FOUND]"
 
     return (
-        f"- get_current_date: {today}\n"
+        f"{current_time_snapshot(today)}\n"
         f"- search_wiki:\n"
         f"  Backend: {wiki_match_mode}\n"
         f"  Search roots: {', '.join(wiki_roots) if wiki_roots else '[NOT CONFIGURED]'}\n"
@@ -396,6 +410,7 @@ def build_coding_tool_outputs(
         )
 
     return (
+        f"{current_time_snapshot()}\n"
         f"- read_harness_config:\n"
         f"  synthesis_root: {format_repo_relative_or_absolute(config.synthesis_dir)}\n"
         f"  llm_wiki_project_root: {format_repo_relative_or_absolute(config.llm_wiki_project_root)}\n"
@@ -529,6 +544,9 @@ def build_pr_system_prompt(config: RunnerConfig) -> str:
     return f"""
     {config_yaml}
 
+    CURRENT TIME SNAPSHOT:
+    {current_time_snapshot()}
+
     REVIEW DESTINATION CONTRACT:
     {destination_md}
 
@@ -613,7 +631,7 @@ def build_hive_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> st
 
 def pr_agent_model(config: RunnerConfig) -> str:
     config_yaml = read_file(config.pr_agent_dir / "config.yaml") or ""
-    return extract_config_value(config_yaml, "model") or "deepseek-v4-pro"
+    return extract_config_value(config_yaml, "model") or "deepseek-v4-flash"
 
 
 def hive_agent_model(config: RunnerConfig) -> str:
@@ -663,7 +681,7 @@ def build_coding_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> 
     - Add the accepted note to the existing HIVE_WEB website through the current llm_wiki-backed publish flow.
     - Use apps/website/ as the style source; do not create a separate visual style.
     - Prefer the existing llm_wiki page -> MySQL knowledge_items -> apps/website/knowledge pipeline over publishing the raw synthesis body.
-    - Preserve live wiki connections: if the selected llm_wiki page references existing [[wikilinks]], keep them renderable and publish linked pages when they are missing from the website dataset.
+    - Preserve live wiki connections: publish the selected llm_wiki page together with its related pages and existing [[wikilinks]] when those pages already exist in llm_wiki.
     - Emit file writes with fenced coding_agent_tool JSON blocks only.
     - Default website target: {format_repo_relative(config.website_dir)}
 
@@ -1920,6 +1938,7 @@ def load_llm_wiki_page(absolute_path: Path) -> dict[str, object]:
         "chip": str(data.get("chip") or ""),
         "status": str(data.get("status") or "review"),
         "tags": data.get("tags") if isinstance(data.get("tags"), list) else [],
+        "related": data.get("related") if isinstance(data.get("related"), list) else [],
         "summary": str(data.get("summary") or first_summary(normalized_body)),
         "body": normalized_body,
         "source_path": format_repo_relative_or_absolute(absolute_path),
@@ -1927,20 +1946,56 @@ def load_llm_wiki_page(absolute_path: Path) -> dict[str, object]:
     }
 
 
-def find_llm_wiki_page_by_link_target(config: RunnerConfig, link_target: str) -> Path | None:
-    target_slug = slugify(link_target)
+def llm_wiki_reference_candidates(reference: str) -> list[str]:
+    raw = str(reference or "").strip()
+    if not raw:
+        return []
+    target = raw.split("|", 1)[0].strip()
+    label = raw.split("|", 1)[1].strip() if "|" in raw else ""
+    candidates: list[str] = []
+    for candidate in (target, Path(target).stem, Path(target).name, label):
+        clean = str(candidate or "").strip()
+        if not clean or clean in candidates:
+            continue
+        candidates.append(clean)
+    return candidates
+
+
+def resolve_llm_wiki_direct_reference(config: RunnerConfig, reference: str) -> Path | None:
+    target = str(reference or "").strip()
+    if not target:
+        return None
+    wiki_root = config.llm_wiki_project_root / "wiki"
+    direct_candidates = [target]
+    if not target.endswith(".md"):
+        direct_candidates.append(f"{target}.md")
+    for candidate in direct_candidates:
+        resolved = (wiki_root / candidate).resolve()
+        if is_relative_to(resolved, wiki_root) and resolved.exists() and resolved.is_file():
+            return resolved
+    return None
+
+
+def find_llm_wiki_page_by_reference(config: RunnerConfig, reference: str) -> Path | None:
+    candidates = llm_wiki_reference_candidates(reference)
+    for candidate in candidates:
+        resolved = resolve_llm_wiki_direct_reference(config, candidate)
+        if resolved is not None:
+            return resolved
+
+    candidate_slugs = {slugify(candidate) for candidate in candidates if candidate}
     for root in llm_wiki_markdown_roots(config):
         if not root.exists():
             continue
         for path in root.rglob("*.md"):
-            if slugify(path.stem) == target_slug:
+            if slugify(path.stem) in candidate_slugs:
                 return path
             content = read_file(path)
             if content is None:
                 continue
             data, body = parse_synthesis_frontmatter(content)
             title = derive_wiki_page_title(str(data.get("title") or data.get("name") or ""), body, path.stem)
-            if slugify(title) == target_slug:
+            if slugify(title) in candidate_slugs:
                 return path
     return None
 
@@ -1952,12 +2007,29 @@ def publish_llm_wiki_page_set(config: RunnerConfig, synthesis_path: Path, synthe
 
     primary_page = load_llm_wiki_page(primary_path)
     primary_slug = sync_knowledge_item_to_db(primary_page)
-    for link_target in primary_page.get("links", []):
-        linked_path = find_llm_wiki_page_by_link_target(config, str(link_target))
-        if linked_path is None:
+    visited: set[Path] = set()
+    queue: deque[Path] = deque([primary_path])
+
+    while queue:
+        current_path = queue.popleft()
+        resolved_current = current_path.resolve()
+        if resolved_current in visited:
             continue
-        linked_page = load_llm_wiki_page(linked_path)
-        sync_knowledge_item_to_db(linked_page)
+        visited.add(resolved_current)
+
+        page = load_llm_wiki_page(current_path)
+        sync_knowledge_item_to_db(page)
+
+        references = [
+            *[str(entry) for entry in page.get("related", []) if str(entry).strip()],
+            *[str(entry) for entry in page.get("links", []) if str(entry).strip()],
+        ]
+        for reference in references:
+            related_path = find_llm_wiki_page_by_reference(config, reference)
+            if related_path is None:
+                continue
+            if related_path.resolve() not in visited:
+                queue.append(related_path)
     return primary_slug
 
 
@@ -2097,6 +2169,7 @@ def build_hive_tool_outputs(config: RunnerConfig, synthesis_path: Path, synthesi
     stage_target = hive_stage_target_path(config, synthesis_path)
     data, body = parse_synthesis_frontmatter(synthesis_content)
     return (
+        f"{current_time_snapshot()}\n"
         f"- read_harness_config:\n"
         f"  accepted_root: {format_repo_relative_or_absolute(config.synthesis_dir)}\n"
         f"  llm_wiki_project_root: {format_repo_relative_or_absolute(config.llm_wiki_project_root)}\n"

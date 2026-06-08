@@ -270,7 +270,7 @@ mark.hla { background: var(--match-act); border-radius: 2px; color: inherit; }
     <span class="tb-label">agent</span>
     <select class="tb-select" id="agent-sel" onchange="filterRuns()">
       <option>All</option><option>doc</option><option>pr</option><option>code</option>
-      <option>coding_agent</option><option>bee_agent</option>
+      <option>coding_agent</option><option>bee_agent</option><option>ask_agent</option>
     </select>
     <span class="tb-label">scope</span>
     <select class="tb-select" id="scope-sel" onchange="filterRuns()">
@@ -529,6 +529,7 @@ function badgeClass(a) {
   if (a==='pr')  return 'b-pr';
   if (a==='code'||a==='coding_agent') return 'b-code';
   if (a==='bee_agent') return 'b-bee';
+  if (a==='ask_agent') return 'b-other';
   return 'b-other';
 }
 function setStatus(txt) { document.getElementById('status-txt').textContent = txt; }

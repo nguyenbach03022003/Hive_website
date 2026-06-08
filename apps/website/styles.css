@@ -1992,8 +1992,9 @@ textarea:focus {
   display: grid;
   grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
   gap: 22px;
-  padding: 28px clamp(18px, 4vw, 40px) 44px;
+  padding: 20px clamp(18px, 4vw, 40px) 20px;
   height: calc(100vh - 69px);
+  box-sizing: border-box;
   overflow: hidden;
 }
 
@@ -2037,14 +2038,32 @@ textarea:focus {
 
 .agent-session {
   display: grid;
-  gap: 4px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
   border: 1px solid var(--border);
   border-radius: 18px;
-  padding: 14px 16px;
+  padding: 10px;
   background: color-mix(in srgb, var(--bg-elev) 92%, transparent);
   color: var(--text-soft);
+}
+
+.agent-session-select {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  border: 0;
+  padding: 4px 6px;
+  background: transparent;
+  color: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.agent-session-select strong,
+.agent-session-select span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .agent-session:hover,
@@ -2052,6 +2071,19 @@ textarea:focus {
   border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
   background: color-mix(in srgb, var(--accent) 8%, var(--bg-elev));
   color: var(--text);
+}
+
+.agent-session-delete {
+  border: 1px solid color-mix(in srgb, var(--danger) 34%, var(--border));
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg-elev));
+  color: var(--danger);
+  cursor: pointer;
+}
+
+.agent-session-delete:hover {
+  background: color-mix(in srgb, var(--danger) 16%, var(--bg-elev));
 }
 
 .agent-main-head,
@@ -2087,6 +2119,7 @@ textarea:focus {
   min-height: 0;
   overflow: auto;
   padding-right: 6px;
+  overscroll-behavior: contain;
 }
 
 .agent-message {
@@ -2136,8 +2169,18 @@ textarea:focus {
 }
 
 .agent-composer textarea {
-  min-height: 140px;
+  min-height: 104px;
+  max-height: 180px;
   resize: vertical;
+}
+
+.agent-composer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  background: var(--bg-elev);
 }
 
 .workflow-hide-when-empty[hidden],
@@ -2336,10 +2379,654 @@ textarea:focus {
 
   .agent-shell {
     min-height: calc(100vh - 69px);
+    height: auto;
+    overflow: visible;
   }
 
   .agent-sidebar,
   .agent-main {
     height: auto;
+    overflow: visible;
+  }
+
+  .agent-thread {
+    max-height: none;
+    overflow: visible;
+  }
+
+  .agent-composer {
+    position: static;
+  }
+}
+
+/* Wikipedia-style interface override */
+:root {
+  --bg: #f8f9fa;
+  --bg-elev: #ffffff;
+  --bg-soft: #f1f2f3;
+  --bg-strong: #eaecf0;
+  --text: #202122;
+  --text-soft: #54595d;
+  --text-mute: #72777d;
+  --border: #a2a9b1;
+  --accent: #3366cc;
+  --accent-2: #0645ad;
+  --shadow: none;
+  --sans: "Linux Libertine", "Hoefler Text", Georgia, "Times New Roman", serif;
+  --serif: "Linux Libertine", "Hoefler Text", Georgia, "Times New Roman", serif;
+}
+
+[data-theme="dark"] {
+  --bg: #101418;
+  --bg-elev: #171b20;
+  --bg-soft: #20262d;
+  --bg-strong: #252b33;
+  --text: #eaecf0;
+  --text-soft: #c8ccd1;
+  --text-mute: #a2a9b1;
+  --border: #54595d;
+  --accent: #8cb4ff;
+  --accent-2: #a6c8ff;
+}
+
+body {
+  background: var(--bg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+a {
+  color: var(--accent-2);
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+.topbar {
+  grid-template-columns: auto 1fr auto;
+  gap: 18px;
+  min-height: 58px;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+  backdrop-filter: none;
+}
+
+.brand {
+  min-width: 220px;
+  gap: 8px;
+  color: var(--text);
+}
+
+.brand:hover {
+  text-decoration: none;
+}
+
+.brand-mark {
+  width: 42px;
+  height: 42px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg-elev);
+  color: var(--text);
+  font-family: var(--serif);
+  font-size: 15px;
+}
+
+.brand-wordmark,
+.brand span:last-child {
+  display: block;
+  font-family: var(--serif);
+  font-size: 22px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.brand small {
+  display: block;
+  margin-left: -4px;
+  color: var(--text-soft);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.nav {
+  justify-content: flex-start;
+  gap: 0;
+  align-self: end;
+}
+
+.nav a {
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  padding: 17px 12px 13px;
+  color: var(--accent-2);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.nav a:hover,
+.nav a.is-active {
+  border-bottom-color: var(--accent);
+  background: transparent;
+  color: var(--accent-2);
+}
+
+.actions {
+  gap: 8px;
+}
+
+.search-trigger,
+.theme-toggle,
+.button,
+.btn,
+.page-chip,
+input,
+select,
+textarea {
+  border-radius: 2px;
+}
+
+.search-trigger {
+  min-width: 300px;
+  padding: 7px 9px;
+  background: var(--bg-elev);
+  color: var(--text-soft);
+}
+
+kbd {
+  border-radius: 2px;
+  background: var(--bg-soft);
+}
+
+.button,
+.btn,
+.btn--primary {
+  border-color: #3366cc;
+  background: #3366cc;
+  color: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.button-soft,
+.button-ghost,
+.btn--muted {
+  border-color: var(--border);
+  background: var(--bg-soft);
+  color: var(--accent-2);
+}
+
+.theme-toggle {
+  width: 34px;
+  height: 34px;
+  background: var(--bg-elev);
+}
+
+.wiki-home {
+  display: grid;
+  grid-template-columns: 176px minmax(0, 1fr);
+  gap: 24px;
+  width: min(1480px, calc(100% - 32px));
+  margin: 0 auto;
+  padding: 20px 0 48px;
+}
+
+.wiki-home__sidebar {
+  position: sticky;
+  top: 78px;
+  align-self: start;
+}
+
+.wiki-home__content {
+  min-width: 0;
+  border-left: 1px solid var(--border);
+  padding-left: 24px;
+}
+
+.hero,
+.section {
+  width: auto;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+
+.wiki-welcome {
+  min-height: 0;
+  overflow: visible;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+}
+
+.hero-grid {
+  display: none;
+}
+
+.hero-shell {
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 24px;
+  max-width: none;
+  padding-bottom: 22px;
+}
+
+.hero-copy h1,
+.auth-hero h1,
+.section-title h2,
+.console-head h2,
+.panel-head h3,
+.panel-head h2,
+.wiki__title,
+.detail-page h1,
+.agent-main-head h1 {
+  font-family: var(--serif);
+  font-weight: 400;
+}
+
+.hero-copy h1 {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+  font-size: clamp(42px, 6vw, 64px);
+  line-height: 1.1;
+}
+
+.lede {
+  max-width: 920px;
+  margin-top: 16px;
+  color: var(--text);
+  font-family: var(--serif);
+  font-size: 21px;
+  line-height: 1.55;
+}
+
+.eyebrow,
+.card-kicker,
+.exec-summary__label,
+.sidenav__heading,
+.toc__heading {
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 12px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.hero-meta {
+  gap: 0;
+  margin-top: 20px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.hero-meta span {
+  border: 0;
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  padding: 10px 12px;
+  background: transparent;
+}
+
+.hero-meta span:last-child {
+  border-right: 0;
+}
+
+.panel,
+.card,
+.record-link,
+.board-column,
+.user-card,
+.search-dialog,
+.activity-card {
+  border-radius: 2px;
+  background: var(--bg-elev);
+  box-shadow: none;
+}
+
+.panel,
+.card,
+.board-column,
+.user-card,
+.activity-card {
+  padding: 16px;
+}
+
+.infobox,
+.hero-console {
+  align-self: start;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+}
+
+.hero-console .card-kicker,
+.hero-console p,
+.hero-console code,
+.hero-console strong,
+.hero-console h2 {
+  color: var(--text);
+}
+
+.console-head {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 10px;
+}
+
+.console-head h2 {
+  font-size: 24px;
+}
+
+.status-pill,
+.pill,
+.tags span,
+.btn {
+  border-radius: 2px;
+}
+
+.status-pill-live {
+  border-color: var(--border);
+  background: var(--bg-elev);
+  color: var(--text-soft);
+}
+
+.infobox-list {
+  margin: 12px 0 0;
+  font-size: 13px;
+}
+
+.infobox-list div {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 58%, transparent);
+  padding: 7px 0;
+}
+
+.infobox-list dt {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.infobox-list dd {
+  margin: 0;
+  color: var(--text-soft);
+}
+
+.console-strip {
+  border-top: 1px solid var(--border);
+  color: var(--text-soft);
+}
+
+.hero-console .console-strip {
+  color: var(--text-soft);
+}
+
+.wiki-section {
+  padding: 24px 0 0;
+}
+
+.section-title {
+  display: block;
+  margin-bottom: 14px;
+}
+
+.section-title h2 {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 4px;
+  font-size: 28px;
+}
+
+.section-title p {
+  max-width: 900px;
+  margin-top: 8px;
+  color: var(--text);
+  font-size: 15px;
+}
+
+.wiki-portal-grid,
+.grid-3,
+.board {
+  gap: 12px;
+}
+
+.card-icon {
+  display: none;
+}
+
+.card h3,
+.record-link h3,
+.board-column h3 {
+  margin-top: 6px;
+  color: var(--accent-2);
+  font-family: var(--serif);
+  font-size: 21px;
+  font-weight: 400;
+}
+
+.spotlight-card {
+  min-height: 0;
+  border-top: 4px solid #cedff2;
+}
+
+.workspace,
+.workspace-wide {
+  grid-template-columns: 250px minmax(0, 1fr);
+}
+
+.filters {
+  position: sticky;
+  top: 78px;
+}
+
+label {
+  color: var(--text);
+  font-size: 13px;
+}
+
+input,
+select,
+textarea {
+  padding: 8px 10px;
+  background: var(--bg-elev);
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.library-toolbar {
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  padding: 0 0 12px;
+  background: transparent;
+}
+
+.knowledge-grid {
+  grid-template-columns: 1fr;
+}
+
+.record-link {
+  padding: 14px 0;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  background: transparent;
+}
+
+.record-link:hover,
+.board-item:hover {
+  transform: none;
+  border-color: var(--border);
+}
+
+.record-link h3 {
+  font-size: 22px;
+}
+
+.record-link p,
+.card p,
+.board-column p,
+.muted {
+  color: var(--text);
+  line-height: 1.55;
+}
+
+.tags {
+  gap: 5px;
+  margin-top: 10px;
+}
+
+.pill,
+.tags span {
+  background: var(--bg-soft);
+  color: var(--text-soft);
+  font-size: 12px;
+}
+
+.pill.type {
+  color: var(--accent-2);
+}
+
+.board-column {
+  padding: 14px;
+  background: var(--bg-soft);
+}
+
+.board-items {
+  grid-template-columns: 1fr;
+}
+
+.board-item {
+  border-radius: 2px;
+  background: var(--bg-elev);
+}
+
+.pagination {
+  padding: 12px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
+}
+
+.page-chip.is-active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.search-modal {
+  background: rgba(0, 0, 0, 0.32);
+}
+
+.search-dialog {
+  border-radius: 2px;
+}
+
+.wiki {
+  width: min(1480px, calc(100% - 32px));
+  grid-template-columns: 190px minmax(0, 1fr) 220px;
+  gap: 24px;
+}
+
+.wiki__head {
+  padding-top: 4px;
+}
+
+.wiki__title {
+  font-size: clamp(34px, 4vw, 48px);
+}
+
+.wiki__subtitle,
+.prose p,
+.prose li {
+  color: var(--text);
+}
+
+.prose {
+  max-width: 940px;
+}
+
+.prose h2 {
+  border-bottom: 1px solid var(--border);
+  font-family: var(--serif);
+  font-weight: 400;
+}
+
+.fade-up {
+  opacity: 1;
+  transform: none;
+  transition: none;
+}
+
+@media (max-width: 1080px) {
+  .wiki-home {
+    grid-template-columns: 1fr;
+  }
+
+  .wiki-home__sidebar {
+    position: static;
+  }
+
+  .wiki-home__content {
+    border-left: 0;
+    padding-left: 0;
+  }
+
+  .hero-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .filters {
+    position: static;
+  }
+}
+
+@media (max-width: 980px) {
+  .topbar {
+    grid-template-columns: 1fr;
+  }
+
+  .brand {
+    min-width: 0;
+  }
+
+  .actions {
+    flex-wrap: wrap;
+  }
+
+  .search-trigger {
+    min-width: auto;
+  }
+
+  .workspace,
+  .workspace-wide {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .wiki-home {
+    width: min(100% - 20px, 1480px);
+  }
+
+  .brand span:last-child,
+  .brand-wordmark {
+    display: block;
+  }
+
+  .hero-meta {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .hero-meta span {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .hero-copy h1 {
+    font-size: 38px;
   }
 }

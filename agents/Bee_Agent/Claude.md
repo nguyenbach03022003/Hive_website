@@ -96,7 +96,7 @@ When given accepted synthesis markdown:
 - publish from the corresponding `workspace/llm_wiki/projects/hive-web/wiki/...` page when available
 - preserve plain YAML frontmatter
 - preserve `tags` as an array
-- preserve renderable `[[wikilinks]]` and publish linked `llm_wiki` pages when they already exist but are missing from the website dataset
+- preserve renderable `[[wikilinks]]` and publish the source page together with its `related` pages and linked `llm_wiki` pages when they already exist
 - rely on the `llm_wiki page -> MySQL knowledge_items -> apps/website/knowledge` flow
 - avoid editing `apps/website/styles.css`, `apps/website/index.html`, `apps/website/app.js`, `apps/website/server.mjs`, or `apps/website/build-pages.mjs` unless the current pipeline cannot publish the requested content
 

@@ -94,7 +94,7 @@ Hive_Agent accepted synthesis note
 ```
 
 The source of truth for website publishing is the page already ingested under `workspace/llm_wiki/projects/hive-web/wiki/` when one exists.
-Bee_Agent should prefer that `llm_wiki` page over the raw handoff body, preserve its live `[[wikilinks]]`, publish any linked pages that are already present in `llm_wiki` but still missing from `knowledge_items`, then build generated pages from the database.
+Bee_Agent should prefer that `llm_wiki` page over the raw handoff body, preserve its live `[[wikilinks]]`, publish the source page together with its `related` pages and linked pages that already exist in `llm_wiki`, then build generated pages from the database.
 
 CodingAgent is expected to run as a closed-loop publishing worker.
 The host should not stop after the first emitted file write.

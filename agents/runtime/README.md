@@ -113,6 +113,7 @@ py trace_agent.py --watch
 ```
 
 Then keep the watcher terminal open and use the website normally. New prompts and responses will be printed as they are traced.
+Ask Agent chat turns are traced as `ask_agent` runs, including the signed-in user/session metadata and retrieved sources.
 
 Desktop GUI for watcher mode:
 

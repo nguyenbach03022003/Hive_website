@@ -66,22 +66,34 @@ function escapeHtml(value = "") {
 function itemText(item) {
   return [
     item.title,
-    item.type,
     item.status,
     item.project,
     item.chip,
     item.summary,
     item.body,
-    ...(item.tags || []),
+    ...allTags(item),
   ].join(" ").toLowerCase();
+}
+
+function allTags(item) {
+  const values = [item.type, ...(Array.isArray(item.tags) ? item.tags : [])].filter(Boolean);
+  return [...new Set(values.map((tag) => String(tag).trim()).filter(Boolean))];
+}
+
+function visibleTags(item, limit = 4) {
+  return allTags(item).slice(0, limit);
+}
+
+function itemLabel(item) {
+  return item.project || visibleTags(item, 1)[0] || "knowledge";
 }
 
 function filteredItems() {
   const query = document.querySelector("#filter-search")?.value.trim().toLowerCase() || "";
-  const type = document.querySelector("#filter-type")?.value || "";
+  const tag = document.querySelector("#filter-tag")?.value || "";
   const status = document.querySelector("#filter-status")?.value || "";
   return state.items.filter((item) => {
-    if (type && item.type !== type) return false;
+    if (tag && !allTags(item).includes(tag)) return false;
     if (status && item.status !== status) return false;
     return !query || itemText(item).includes(query);
   });
@@ -93,18 +105,18 @@ function paginationWindow(page, totalPages) {
 }
 
 function renderOptions() {
-  const typeSelect = document.querySelector("#filter-type");
+  const tagSelect = document.querySelector("#filter-tag");
   const statusSelect = document.querySelector("#filter-status");
-  if (!typeSelect || !statusSelect) return;
+  if (!tagSelect || !statusSelect) return;
 
-  const currentType = typeSelect.value;
+  const currentTag = tagSelect.value;
   const currentStatus = statusSelect.value;
-  const types = [...new Set(state.items.map((item) => item.type).filter(Boolean))].sort();
+  const tags = [...new Set(state.items.flatMap(allTags))].sort();
   const statuses = [...new Set(state.items.map((item) => item.status).filter(Boolean))].sort();
 
-  typeSelect.innerHTML = '<option value="">All types</option>' + types.map((type) => `<option value="${escapeHtml(type)}">${escapeHtml(type)}</option>`).join("");
+  tagSelect.innerHTML = '<option value="">All tags</option>' + tags.map((tag) => `<option value="${escapeHtml(tag)}">${escapeHtml(tag)}</option>`).join("");
   statusSelect.innerHTML = '<option value="">All statuses</option>' + statuses.map((status) => `<option value="${escapeHtml(status)}">${escapeHtml(status)}</option>`).join("");
-  typeSelect.value = currentType;
+  tagSelect.value = currentTag;
   statusSelect.value = currentStatus;
 }
 
@@ -162,12 +174,12 @@ function renderKnowledgeList() {
   }
 
   pageItems.forEach((item) => {
+    const tags = visibleTags(item);
     const link = document.createElement("a");
     link.className = "record-link fade-up";
     link.href = `/knowledge/${encodeURIComponent(item.slug)}/`;
     link.innerHTML = `
       <div class="record-topline">
-        <span class="pill type">${escapeHtml(item.type || "note")}</span>
         <span class="pill">${escapeHtml(item.status || "draft")}</span>
       </div>
       <h3>${escapeHtml(item.title)}</h3>
@@ -177,6 +189,7 @@ function renderKnowledgeList() {
         ${item.chip ? `<span class="pill">${escapeHtml(item.chip)}</span>` : ""}
         ${item.source_path ? `<span class="pill mono-pill">${escapeHtml(item.source_path)}</span>` : ""}
       </div>
+      ${tags.length ? `<div class="tags">${tags.map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</div>` : ""}
     `;
     list.appendChild(link);
   });
@@ -186,12 +199,12 @@ function renderKnowledgeList() {
 
 function renderStats() {
   const projects = new Set(state.items.map((item) => item.project).filter(Boolean));
-  const tags = new Set(state.items.flatMap((item) => item.tags || []).filter(Boolean));
+  const tags = new Set(state.items.flatMap(allTags));
   const stats = {
     articles: state.items.length,
     projects: projects.size,
     tags: tags.size,
-    concepts: state.items.filter((item) => item.type === "concept").length,
+    concepts: state.items.filter((item) => allTags(item).map((tag) => tag.toLowerCase()).includes("concept")).length,
   };
   Object.entries(stats).forEach(([key, value]) => {
     const node = document.querySelector(`[data-stat="${key}"]`);
@@ -200,9 +213,9 @@ function renderStats() {
 }
 
 function classifyCollection(item) {
-  const type = String(item.type || "").toLowerCase();
-  if (type === "bug") return "bugs";
-  if (type === "concept") return "concepts";
+  const tags = allTags(item).map((tag) => tag.toLowerCase());
+  if (tags.includes("bug")) return "bugs";
+  if (tags.includes("concept")) return "concepts";
   return "implementation";
 }
 
@@ -223,7 +236,7 @@ function renderBoard() {
       ? visibleItems.map((item) => `
           <a class="board-item" href="/knowledge/${encodeURIComponent(item.slug)}/">
             <strong>${escapeHtml(item.title)}</strong>
-            <span>${escapeHtml(item.project || item.type || "knowledge")}</span>
+            <span>${escapeHtml(itemLabel(item))}</span>
           </a>
         `).join("")
       : '<div class="empty-state"><strong>Empty</strong><span>No notes in this state.</span></div>';
@@ -267,14 +280,14 @@ async function refreshLibrary() {
 
 function clearFilters() {
   document.querySelector("#filter-search").value = "";
-  document.querySelector("#filter-type").value = "";
+  document.querySelector("#filter-tag").value = "";
   document.querySelector("#filter-status").value = "";
   state.libraryPage = 1;
   renderKnowledgeList();
 }
 
 function setupFilters() {
-  ["#filter-search", "#filter-type", "#filter-status"].forEach((selector) => {
+  ["#filter-search", "#filter-tag", "#filter-status"].forEach((selector) => {
     document.querySelector(selector)?.addEventListener("input", () => {
       state.libraryPage = 1;
       renderKnowledgeList();
@@ -306,7 +319,7 @@ function setupSearch() {
     results.innerHTML = matches.map((item) => `
       <a class="search-result" href="/knowledge/${encodeURIComponent(item.slug)}/">
         <strong>${escapeHtml(item.title)}</strong>
-        <span>${escapeHtml(item.project || item.type || "knowledge")}</span>
+        <span>${escapeHtml(itemLabel(item))}</span>
       </a>
     `).join("");
   };

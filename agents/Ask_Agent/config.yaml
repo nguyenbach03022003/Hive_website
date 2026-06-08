@@ -1,0 +1,7 @@
+name: Ask_Agent
+paths:
+  llm_wiki_project_root: "workspace/llm_wiki/projects/hive-web"
+  llm_wiki_api_base: "http://127.0.0.1:19828/api/v1"
+runtime:
+  max_tool_turns: 4
+  default_top_k: 5
