@@ -1006,28 +1006,54 @@ def extract_pr_agent_tool_calls(review_output: str) -> list[dict[str, object]]:
 def extract_coding_agent_tool_calls(agent_output: str) -> tuple[list[dict[str, str]], list[str]]:
     calls: list[dict[str, str]] = []
     diagnostics: list[str] = []
-    for match in re.finditer(r"(?ms)^```coding_agent_tool\s*\n(.*?)\n```", agent_output):
-        raw_payload = match.group(1).strip()
+    seen_signatures: set[tuple[str, str, str]] = set()
+    for match in re.finditer(r"(?ms)^```([a-zA-Z0-9_-]+)?\s*\n(.*?)\n```", agent_output):
+        fence_label = (match.group(1) or "").strip().lower()
+        raw_payload = match.group(2).strip()
+        if fence_label not in {"coding_agent_tool", "json", "tool"}:
+            continue
         try:
             payload = json.loads(raw_payload)
         except json.JSONDecodeError as exc:
+            if fence_label != "coding_agent_tool":
+                continue
             message = f"Ignored invalid Coding Agent tool JSON: {exc}. Raw block: {raw_payload[:200]}"
             print(f"WARNING: {message}")
             diagnostics.append(message)
             continue
 
         if not isinstance(payload, dict):
+            if fence_label != "coding_agent_tool":
+                continue
             message = f"Ignored Coding Agent tool call because payload is not an object. Raw block: {raw_payload[:200]}"
             print(f"WARNING: {message}")
             diagnostics.append(message)
             continue
 
-        tool = payload.get("tool")
+        nested = payload.get("arguments")
+        if not isinstance(nested, dict):
+            nested = payload.get("input")
+        if not isinstance(nested, dict):
+            nested = payload.get("params")
+        if not isinstance(nested, dict):
+            nested = {}
+
+        tool = payload.get("tool") or payload.get("name") or payload.get("action")
         path = payload.get("path")
+        if not isinstance(path, str):
+            path = nested.get("path")
         content = payload.get("content")
-        if not isinstance(tool, str) or not isinstance(path, str) or not isinstance(content, str):
+        if not isinstance(content, str):
+            content = nested.get("content")
+
+        normalized_tool = "write_file" if tool in {"coding_agent_tool", "write_file"} else tool
+        if not isinstance(normalized_tool, str) or normalized_tool != "write_file" or not isinstance(path, str) or not isinstance(content, str):
+            if fence_label != "coding_agent_tool" and not (
+                isinstance(normalized_tool, str) and normalized_tool == "write_file"
+            ):
+                continue
             missing_fields = [
-                name for name, value in (("tool", tool), ("path", path), ("content", content))
+                name for name, value in (("tool", normalized_tool), ("path", path), ("content", content))
                 if not isinstance(value, str)
             ]
             message = (
@@ -1039,7 +1065,11 @@ def extract_coding_agent_tool_calls(agent_output: str) -> tuple[list[dict[str, s
             diagnostics.append(message)
             continue
 
-        calls.append({"tool": tool, "path": path, "content": content})
+        signature = (normalized_tool, path, content)
+        if signature in seen_signatures:
+            continue
+        seen_signatures.add(signature)
+        calls.append({"tool": normalized_tool, "path": path, "content": content})
     return calls, diagnostics
 
 
@@ -1846,9 +1876,10 @@ def delete_coding_agent_state(state_path: Path) -> None:
 
 
 def parse_coding_agent_status(agent_output: str) -> str | None:
-    match = re.search(r"(?mi)^\s*STATUS:\s*(COMPLETE|CONTINUE)\s*$", agent_output)
+    match = re.search(r"(?mi)^\s*STATUS:\s*(COMPLETE|CONTINUE|DONE)\s*$", agent_output)
     if match:
-        return match.group(1).upper()
+        status = match.group(1).upper()
+        return "COMPLETE" if status == "DONE" else status
     return None
 
 
@@ -2913,6 +2944,7 @@ def run_coding_agent(
     client: BaseClient,
     config: RunnerConfig,
     write_output: bool = True,
+    max_turns: int = 5,
 ) -> str | None:
     synthesis_path = synthesis_path.resolve()
     synthesis_content = read_file(synthesis_path)
@@ -2929,9 +2961,10 @@ def run_coding_agent(
     print(f"--- Running Bee_Agent on accepted synthesis: {synthesis_path} ---")
     initial_user_message = (
         "PR_Agent accepted this synthesis. Execute the smallest useful closed-loop "
-        "website update for the repository. First decide the minimal repository "
-        "changes, then emit coding_agent_tool write_file calls for every file that "
-        "should change, and include a concise verification summary in normal text. "
+        "website update for the repository. Work in small turns instead of one large pass. "
+        "First decide the minimal repository changes, then emit only the next small batch "
+        "of coding_agent_tool write_file calls for this turn, and include a concise verification summary in normal text. "
+        "Prefer at most 2 write_file calls per turn unless a third file is strictly required to keep the pipeline coherent. "
         "Use `STATUS: CONTINUE` when you expect another observation turn. "
         "Use `STATUS: COMPLETE` when the task is finished.\n\n"
         f"{synthesis_content}"
@@ -2940,7 +2973,7 @@ def run_coding_agent(
         config,
         build_coding_tool_outputs(config, synthesis_path, synthesis_content, turn=1),
     )
-    max_turns = 3
+    max_turns = max(2, max_turns)
     turn_observations: list[str] = []
     all_written_paths: list[Path] = []
     auto_published_page: Path | None = None
@@ -2968,6 +3001,26 @@ def run_coding_agent(
 
     for turn in range(1, max_turns + 1):
         user_message = initial_user_message
+        if turn == 1:
+            user_message += (
+                "\n\n--- TURN CONTRACT ---\n"
+                "This is turn 1. Do not try to finish the whole publish flow in one response. "
+                "Use this turn for the first minimal repository step only, usually source normalization or the smallest required content fix. "
+                "Unless the repository is already publish-ready, end with `STATUS: CONTINUE`."
+            )
+        elif turn == 2:
+            user_message += (
+                "\n\n--- TURN CONTRACT ---\n"
+                "This is turn 2. Continue from the verified repo state. "
+                "Apply the next smallest publish step only. If the canonical source is already correct, focus on the next publish artifact. "
+                "End with `STATUS: CONTINUE` if another verification or cleanup turn is still useful."
+            )
+        else:
+            user_message += (
+                "\n\n--- TURN CONTRACT ---\n"
+                "This is a later turn. Only emit follow-up writes that are directly justified by the previous observations. "
+                "If the repo already looks correct, emit no tool calls and return `STATUS: COMPLETE`."
+            )
         if turn_observations:
             user_message += "\n\n--- PREVIOUS EXECUTION OBSERVATIONS ---\n" + "\n".join(turn_observations)
             user_message += (
@@ -3022,8 +3075,10 @@ def run_coding_agent(
             status = parse_coding_agent_status(agent_output)
             turn_written_paths = []
 
-        if not tool_calls and turn == 1:
-            if not used_fallback:
+        if not tool_calls:
+            if status == "CONTINUE" and turn < max_turns:
+                tool_diagnostics = [*tool_diagnostics, f"Bee_Agent turn {turn} requested another turn without file writes."]
+            elif turn == 1 and not used_fallback:
                 auto_published_page = fallback_publish_synthesis_to_website(config, synthesis_path, synthesis_content, write_output)
                 used_fallback = True
                 if auto_published_page:
@@ -3035,7 +3090,7 @@ def run_coding_agent(
                     print(f"-> Bee_Agent fallback built website page: {auto_published_page}")
                 else:
                     print("WARNING: Bee_Agent returned no coding_agent_tool calls; no files changed.")
-        elif tool_calls:
+        else:
             turn_written_paths = execute_coding_agent_tool_calls(tool_calls, write_output=write_output)
             if turn_written_paths and write_output:
                 print(f"-> Bee_Agent turn {turn} wrote files: {len(turn_written_paths)}")
@@ -3171,7 +3226,7 @@ def parse_args() -> argparse.Namespace:
         "--max-turns",
         type=int,
         default=3,
-        help="Maximum loop turns when --engine langgraph is used",
+        help="Maximum loop turns for Bee/Coding runs",
     )
     parser.add_argument(
         "--date",
@@ -3204,12 +3259,17 @@ def build_client(args: argparse.Namespace) -> BaseClient:
     load_dotenv(LOCAL_ENV_PATH, override=False)
     provider = normalize_provider(os.getenv("RUNTIME_AGENT_PROVIDER") or os.getenv("AI_PROVIDER") or "deepseek")
     timeout_ms = int(os.getenv("CLI_TIMEOUT_MS", "300000"))
+    if args.agent == "bee_agent":
+        timeout_ms = int(os.getenv("BEE_AGENT_CLI_TIMEOUT_MS", str(timeout_ms)))
     if provider == "codex_cli":
+        reasoning_effort = os.getenv("CODEX_CLI_REASONING_EFFORT", "medium")
+        if args.agent == "bee_agent":
+            reasoning_effort = os.getenv("BEE_AGENT_CODEX_CLI_REASONING_EFFORT", reasoning_effort)
         return CliClient(
             provider,
             command=os.getenv("CODEX_CLI_COMMAND", "codex"),
             model_override=os.getenv("CODEX_CLI_MODEL", ""),
-            codex_reasoning_effort=os.getenv("CODEX_CLI_REASONING_EFFORT", "medium"),
+            codex_reasoning_effort=reasoning_effort,
             timeout_ms=timeout_ms,
         )
     if provider == "claude_cli":
@@ -3338,6 +3398,7 @@ def run_interactive_menu(args: argparse.Namespace, config: RunnerConfig) -> int:
                     client=client,
                     config=config,
                     write_output=not args.no_write,
+                    max_turns=args.max_turns,
                 )
             return 0
         print("Lua chon khong hop le. Thu lai.")
@@ -3407,6 +3468,7 @@ def main() -> int:
                     client=client,
                     config=config,
                     write_output=not args.no_write,
+                    max_turns=args.max_turns,
                 )
         else:
             print(f"ERROR: unsupported agent: {args.agent}")

@@ -77,9 +77,11 @@ SEARCH_AGENT_MODEL=deepseek-v4-flash
 CODEX_CLI_COMMAND=codex
 CODEX_CLI_MODEL=
 CODEX_CLI_REASONING_EFFORT=medium
+BEE_AGENT_CODEX_CLI_REASONING_EFFORT=low
 CLAUDE_CLI_COMMAND=claude
 CLAUDE_CLI_MODEL=
 CLI_TIMEOUT_MS=300000
+BEE_AGENT_CLI_TIMEOUT_MS=420000
 STARTUP_PROBE_TIMEOUT_MS=15000
 
 LLM_WIKI_API_BASE=http://127.0.0.1:19828/api/v1
@@ -93,6 +95,8 @@ Set `AI_PROVIDER` to `deepseek`, `codex_cli`, or `claude_cli` to choose the defa
 `SEARCH_AGENT_MODEL` controls the DeepSeek model used by Ask Agent search/chat calls. `WEB_PORT`, `WORKFLOW_PORT`, `WORKFLOW_SERVER_BASE`, and `CORS_ORIGIN` should stay aligned when changing local ports.
 
 When using `codex_cli` or `claude_cli`, install and authenticate that CLI on the server machine first. `CODEX_CLI_MODEL` and `CLAUDE_CLI_MODEL` are optional overrides; if left blank the CLI default model is used. `CODEX_CLI_REASONING_EFFORT` is passed explicitly to `codex exec` as `reasoning.effort`.
+
+`Bee_Agent` can override the shared CLI settings with `BEE_AGENT_CLI_TIMEOUT_MS` and `BEE_AGENT_CODEX_CLI_REASONING_EFFORT`. That lets Bee run with a longer timeout and lighter reasoning without changing Doc, PR, Hive, or Ask Agent behavior.
 
 `LLM_WIKI_API_BASE` and `LLM_WIKI_API_TOKEN` are only needed when using the local `llm_wiki` integration. File-only staging still writes artifacts to the repo.
 

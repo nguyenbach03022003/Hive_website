@@ -1066,15 +1066,118 @@ function buildAskAgentCliContext(sources = []) {
   ].join("\n")).join("\n\n");
 }
 
-function buildAskAgentCliUserPrompt({ question, conversationBlock, sources }) {
+function extractCliJsonFenceBlocks(text, allowedLabels = []) {
+  const matches = [...String(text || "").matchAll(/^```([a-zA-Z0-9_-]+)?\s*\r?\n([\s\S]*?)\r?\n```/gm)];
+  return matches
+    .map((match) => ({
+      label: String(match[1] || "").trim().toLowerCase(),
+      body: String(match[2] || "").trim(),
+      raw: match[0],
+    }))
+    .filter((block) => allowedLabels.length ? allowedLabels.includes(block.label) : true);
+}
+
+function normalizeAskAgentCliToolPayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const nested = payload.arguments && typeof payload.arguments === "object"
+    ? payload.arguments
+    : payload.input && typeof payload.input === "object"
+      ? payload.input
+      : payload.params && typeof payload.params === "object"
+        ? payload.params
+        : {};
+  const toolName = String(payload.tool || payload.name || payload.action || "").trim();
+  if (!toolName) return null;
+  if (toolName === "search_llm_wiki") {
+    const query = String(payload.query ?? nested.query ?? "").trim();
+    const topKRaw = payload.top_k ?? payload.topK ?? nested.top_k ?? nested.topK ?? 5;
+    const topK = Math.max(1, Math.min(8, Number(topKRaw || 5)));
+    if (!query) return null;
+    return {
+      name: toolName,
+      arguments: {
+        query,
+        top_k: Number.isFinite(topK) ? topK : 5,
+      },
+    };
+  }
+  if (toolName === "read_llm_wiki_page") {
+    const path = String(payload.path ?? nested.path ?? "").trim();
+    if (!path) return null;
+    return {
+      name: toolName,
+      arguments: { path },
+    };
+  }
+  return null;
+}
+
+function extractAskAgentCliToolCalls(output, { callIndex = 1 } = {}) {
+  const diagnostics = [];
+  const toolCalls = [];
+  const seen = new Set();
+  const blocks = extractCliJsonFenceBlocks(output, ["ask_agent_tool", "json", "tool"]);
+  for (const [index, block] of blocks.entries()) {
+    let payload;
+    try {
+      payload = JSON.parse(block.body);
+    } catch (error) {
+      if (block.label === "ask_agent_tool") {
+        diagnostics.push(`Ignored invalid Ask_Agent tool JSON: ${error.message}`);
+      }
+      continue;
+    }
+    const normalized = normalizeAskAgentCliToolPayload(payload);
+    if (!normalized) {
+      if (block.label === "ask_agent_tool") {
+        diagnostics.push("Ignored Ask_Agent tool block because it did not match a supported tool contract.");
+      }
+      continue;
+    }
+    const signature = `${normalized.name}:${JSON.stringify(normalized.arguments)}`;
+    if (seen.has(signature)) continue;
+    seen.add(signature);
+    toolCalls.push({
+      id: `cli_tool_${callIndex}_${index + 1}`,
+      type: "function",
+      function: {
+        name: normalized.name,
+        arguments: JSON.stringify(normalized.arguments),
+      },
+    });
+  }
+  const answerText = String(output || "")
+    .replace(/^```([a-zA-Z0-9_-]+)?\s*\r?\n[\s\S]*?\r?\n```[ \t]*\r?\n?/gm, "")
+    .trim();
+  return { toolCalls, answerText, diagnostics };
+}
+
+function buildAskAgentCliUserPrompt({ question, conversationBlock, sources, toolTranscript, turn }) {
   return [
     conversationBlock ? `Recent conversation:\n${conversationBlock}` : "",
+    `Turn: ${turn}`,
     `Question:\n${question}`,
+    "CLI tool contract:",
+    [
+      "If you need evidence, emit one or more fenced `ask_agent_tool` JSON blocks and no prose in that turn.",
+      "Supported tools: `search_llm_wiki`, `read_llm_wiki_page`.",
+      "Tool block format:",
+      "```ask_agent_tool",
+      "{\"tool\":\"search_llm_wiki\",\"query\":\"STM32H7\",\"top_k\":5}",
+      "```",
+      "or",
+      "```ask_agent_tool",
+      "{\"tool\":\"read_llm_wiki_page\",\"path\":\"workspace/llm_wiki/projects/hive-web/wiki/entities/example.md\"}",
+      "```",
+      "When you already have enough evidence, answer in plain text with inline citations like [Source 1].",
+      "Do not mix a final answer with tool blocks in the same turn.",
+    ].join("\n"),
     "Grounding context from llm_wiki:",
     buildAskAgentCliContext(sources),
+    toolTranscript ? `Host tool transcript:\n${toolTranscript}` : "",
     "Answer only from the grounding context above.",
     "If the context is insufficient, say the knowledge base does not contain enough information.",
-    "When citing evidence, use inline references like [1] or [2].",
+    "When citing evidence, use inline references like [Source 1] or [Source 2].",
   ].filter(Boolean).join("\n\n");
 }
 
@@ -1432,9 +1535,9 @@ async function runStartupProbes() {
   }
 }
 
-async function callAskAgentCliModel({ trace, callIndex, question, conversationBlock, sources, systemPrompt }) {
+async function callAskAgentCliModel({ trace, callIndex, question, conversationBlock, sources, systemPrompt, toolTranscript, turn }) {
   const startedAt = nowIso();
-  const userPrompt = buildAskAgentCliUserPrompt({ question, conversationBlock, sources });
+  const userPrompt = buildAskAgentCliUserPrompt({ question, conversationBlock, sources, toolTranscript, turn });
   await writeAskAgentTracePayload(trace, "request", {
     ...askAgentTraceBase({ ...trace, callIndex }, startedAt),
     phase: "request",
@@ -2095,35 +2198,95 @@ async function askKnowledgeAgent(question, history = [], traceContext = null) {
     : "";
   const systemPrompt = await buildAskAgentHarnessPrompt();
   if (ASK_AGENT_PROVIDER !== "deepseek") {
-    const initialResults = await searchLlmWikiPages(trimmedQuestion, 5);
     const sourceMap = new Map();
-    const cliSources = [];
-    for (const result of initialResults.slice(0, 3)) {
-      const detailed = await readLlmWikiPageByToolPath(result.source_path);
-      const key = detailed.source_path || detailed.slug || detailed.title;
-      if (!sourceMap.has(key)) sourceMap.set(key, { ...detailed, source_index: sourceMap.size + 1 });
-      cliSources.push(sourceMap.get(key));
-    }
-    const searchRuns = [{
-      id: "host_search_1",
-      name: "host_search_llm_wiki",
-      arguments: JSON.stringify({ query: trimmedQuestion, top_k: 5 }),
-      result: {
-        ok: true,
-        tool: "host_search_llm_wiki",
-        results: cliSources.map((source) => sourceForAnswer(source, source.source_index)),
-      },
-      trace_call_index: 1,
-    }];
+    const toolRuns = [];
+    const diagnostics = [];
+    let toolTranscript = "";
+    let answer = "";
+    let nextCallIndex = 1;
     await writeAskAgentTraceManifest(trace);
-    const answer = String(await callAskAgentCliModel({
-      trace,
-      callIndex: 1,
-      question: trimmedQuestion,
-      conversationBlock,
-      sources: cliSources,
-      systemPrompt,
-    }) || "").trim();
+
+    for (let turn = 1; turn <= 4; turn += 1) {
+      const modelCallIndex = nextCallIndex;
+      nextCallIndex += 1;
+      const currentSources = [...sourceMap.values()].sort((left, right) => left.source_index - right.source_index);
+      const responseText = String(await callAskAgentCliModel({
+        trace,
+        callIndex: modelCallIndex,
+        question: trimmedQuestion,
+        conversationBlock,
+        sources: currentSources,
+        systemPrompt,
+        toolTranscript,
+        turn,
+      }) || "").trim();
+
+      const { toolCalls, answerText, diagnostics: parseDiagnostics } = extractAskAgentCliToolCalls(responseText, { callIndex: modelCallIndex });
+      diagnostics.push(...parseDiagnostics);
+
+      if (toolCalls.length) {
+        const resultChunks = [];
+        for (const toolCall of toolCalls) {
+          const toolCallIndex = nextCallIndex;
+          nextCallIndex += 1;
+          const result = await executeTracedAskAgentToolCall({
+            trace,
+            callIndex: toolCallIndex,
+            toolCall,
+            sourceMap,
+          });
+          toolRuns.push({
+            id: toolCall.id,
+            name: toolCall?.function?.name || "",
+            arguments: toolCall?.function?.arguments || "{}",
+            result,
+            trace_call_index: toolCallIndex,
+          });
+          resultChunks.push([
+            `Tool: ${toolCall.function.name}`,
+            `Arguments: ${toolCall.function.arguments}`,
+            `Result: ${JSON.stringify(result, null, 2)}`,
+          ].join("\n"));
+        }
+        toolTranscript = [
+          toolTranscript,
+          `Turn ${turn} model output:\n${responseText}`,
+          `Turn ${turn} host tool results:\n${resultChunks.join("\n\n")}`,
+        ].filter(Boolean).join("\n\n");
+        continue;
+      }
+
+      if (!sourceMap.size && turn < 4) {
+        toolTranscript = [
+          toolTranscript,
+          `Turn ${turn} model output:\n${responseText || "[empty response]"}`,
+          "Host reminder: you have not used Ask_Agent tools yet. Call search_llm_wiki before answering factual questions.",
+        ].filter(Boolean).join("\n\n");
+        continue;
+      }
+
+      answer = answerText || responseText;
+      break;
+    }
+
+    if (!answer.trim()) {
+      const modelCallIndex = nextCallIndex;
+      nextCallIndex += 1;
+      answer = String(await callAskAgentCliModel({
+        trace,
+        callIndex: modelCallIndex,
+        question: trimmedQuestion,
+        conversationBlock,
+        sources: [...sourceMap.values()].sort((left, right) => left.source_index - right.source_index),
+        systemPrompt,
+        toolTranscript: [
+          toolTranscript,
+          "Host instruction: stop requesting tools. Provide the final answer from the existing tool results only. If evidence is insufficient, say so explicitly.",
+        ].filter(Boolean).join("\n\n"),
+        turn: 5,
+      }) || "").trim();
+    }
+
     const sources = [...sourceMap.values()]
       .sort((left, right) => left.source_index - right.source_index)
       .map((source) => sourceForAnswer(source, source.source_index));
@@ -2131,16 +2294,18 @@ async function askKnowledgeAgent(question, history = [], traceContext = null) {
       await writeAskAgentTraceResponse(trace, {
         responseText: "ERROR: CLI provider returned an empty answer",
         sources,
-        searchRuns,
-        callIndex: 2,
+        searchRuns: toolRuns,
+        rejectedSources: diagnostics,
+        callIndex: nextCallIndex,
       });
       throw Object.assign(new Error("CLI provider returned an empty answer"), { status: 502 });
     }
     await writeAskAgentTraceResponse(trace, {
       responseText: answer,
       sources,
-      searchRuns,
-      callIndex: 2,
+      searchRuns: toolRuns,
+      rejectedSources: diagnostics,
+      callIndex: nextCallIndex,
     });
     return {
       answer,

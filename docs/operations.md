@@ -77,6 +77,8 @@ CODEX_CLI_COMMAND=codex
 CODEX_CLI_MODEL=
 CODEX_CLI_REASONING_EFFORT=medium
 CLI_TIMEOUT_MS=300000
+BEE_AGENT_CODEX_CLI_REASONING_EFFORT=low
+BEE_AGENT_CLI_TIMEOUT_MS=420000
 ```
 
 Optional `llm_wiki` environment:
@@ -380,4 +382,3 @@ Check:
   - workspace UI
   - these docs
   - agent harness docs if ownership changes
-
