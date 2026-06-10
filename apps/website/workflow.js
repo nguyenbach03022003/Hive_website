@@ -6,7 +6,7 @@ const state = {
   events: [],
   activeTab: "raw",
 };
-const BACKGROUND_PUBLISH_STAGES = new Set(["auto_publish_queued", "hive_running", "bee_running"]);
+const BACKGROUND_PUBLISH_STAGES = new Set(["auto_publish_queued", "hive_running", "llm_wiki_waiting", "bee_running"]);
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -54,6 +54,59 @@ function canManagePublishing() {
   return ["senior", "admin"].includes(state.user?.role);
 }
 
+function formatStageLabel(stage) {
+  const normalized = String(stage || "").toLowerCase();
+  return {
+    raw_submitted: "Raw submitted",
+    awaiting_author: "Awaiting author",
+    pr_clarify: "Need clarification",
+    awaiting_approval: "Awaiting approval",
+    auto_publish_queued: "Queued",
+    hive_running: "Hive running",
+    llm_wiki_waiting: "Waiting for llm_wiki",
+    bee_running: "Bee running",
+    hive_staged: "Hive staged",
+    approved: "Approved",
+    published: "Published",
+  }[normalized] || stage || "Unknown";
+}
+
+function queueStatusText(item) {
+  const queue = item?.publish_queue;
+  if (!queue) return "";
+  if (queue.is_active) return "Processing now";
+  if (queue.is_queued && queue.position) return `Queue #${queue.position}`;
+  return "";
+}
+
+function publishReasonText(item) {
+  if (!item) return "";
+  const stage = String(item.current_stage || "").toLowerCase();
+  const queue = item.publish_queue || {};
+  if (stage === "auto_publish_queued") {
+    if (queue.position && queue.position > 1) return `Waiting for ${queue.position - 1} file(s) ahead in the publish queue`;
+    return "Queued and waiting for the publish worker";
+  }
+  if (stage === "hive_running") {
+    return "Hive_Agent is preparing the llm_wiki handoff";
+  }
+  if (stage === "llm_wiki_waiting") {
+    return "Bee_Agent has not started yet because llm_wiki ingest is still running";
+  }
+  if (stage === "bee_running") {
+    return "Bee_Agent is publishing the website page now";
+  }
+  if (stage === "published") {
+    return "Publish completed";
+  }
+  if (stage === "hive_staged") {
+    return item.last_error
+      ? "Hive finished, but publish stopped before Bee_Agent could complete"
+      : "Hive finished and Bee_Agent has not completed yet";
+  }
+  return "";
+}
+
 function setStatus(message, isError = false) {
   const node = document.getElementById("case-error");
   if (!node) return;
@@ -98,10 +151,13 @@ function renderCaseList() {
   count.textContent = `${state.cases.length} case${state.cases.length === 1 ? "" : "s"}`;
   list.innerHTML = state.cases.map((item) => {
     const active = item.id === state.selectedCaseId ? " is-active" : "";
+    const queueText = queueStatusText(item);
+    const reasonText = publishReasonText(item);
     return `
       <button class="workflow-case${active}" type="button" data-case-id="${item.id}">
         <strong>${escapeHtml(item.title)}</strong>
-        <span>${escapeHtml(item.current_stage)}</span>
+        <span>${escapeHtml(formatStageLabel(item.current_stage))}</span>
+        <span>${escapeHtml(reasonText || queueText || "No publish job")}</span>
         <span>${escapeHtml(item.owner_email)}</span>
       </button>
     `;
@@ -121,15 +177,19 @@ function renderSummary() {
   document.getElementById("case-title").textContent = item ? item.title : "Select a case";
   const stagePill = document.getElementById("case-stage-pill");
   if (stagePill) {
-    stagePill.textContent = item ? item.current_stage : "Idle";
+    stagePill.textContent = item ? formatStageLabel(item.current_stage) : "Idle";
     stagePill.className = `workflow-badge ${stageBadgeClass(item?.current_stage)}`;
   }
+  const queueText = queueStatusText(item);
+  const reasonText = publishReasonText(item);
   document.getElementById("case-meta").innerHTML = item ? `
     <span><strong>Owner:</strong> ${escapeHtml(item.owner_email)}</span>
     <span><strong>Raw:</strong> ${escapeHtml(item.raw_filename)}</span>
     <span><strong>PR:</strong> <span class="workflow-badge ${verdictBadgeClass(item.pr_verdict)}">${escapeHtml(item.pr_verdict || "pending")}</span></span>
     <span><strong>Approval:</strong> ${escapeHtml(approvalLabel)}</span>
     <span><strong>llm_wiki:</strong> ${escapeHtml(item.llm_wiki_mode || "not-started")}</span>
+    ${queueText ? `<span><strong>Publish queue:</strong> ${escapeHtml(queueText)}</span>` : ""}
+    ${reasonText ? `<span><strong>Reason:</strong> ${escapeHtml(reasonText)}</span>` : ""}
   ` : "";
 
   const actions = document.getElementById("case-actions");
@@ -146,7 +206,16 @@ function renderSummary() {
     : [
       { id: "run-doc", label: "Run Doc_Agent" },
       { id: "run-pr", label: "Run PR_Agent", disabled: !item.draft_path },
-      { id: "approve", label: "Approve Note", disabled: item.pr_verdict !== "PASS" || !item.synthesis_path || !canApprove() },
+      {
+        id: "approve",
+        label: "Approve Note",
+        disabled: item.pr_verdict !== "PASS"
+          || !item.synthesis_path
+          || !canApprove()
+          || String(item.approval_status || "").toLowerCase() === "approved"
+          || BACKGROUND_PUBLISH_STAGES.has(String(item.current_stage || "").toLowerCase())
+          || String(item.current_stage || "").toLowerCase() === "published",
+      },
     ];
   actions.innerHTML = buttons.map((button) => `
     <button class="button button-soft" type="button" data-action="${button.id}" ${button.disabled ? "disabled" : ""}>${button.label}</button>
@@ -541,7 +610,7 @@ async function performAction(action) {
     }
     setStatus(
       action === "approve"
-        ? "Approved. Hive_Agent and Bee_Agent are running in background."
+        ? "Approved. Case added to the publish queue."
         : (isOperator() && action === "run-pr" ? "Submission completed." : `${action} completed.`),
     );
   } catch (error) {
@@ -550,7 +619,7 @@ async function performAction(action) {
 }
 
 function shouldPollSelectedCase() {
-  return BACKGROUND_PUBLISH_STAGES.has(String(state.selectedCase?.current_stage || "").toLowerCase());
+  return state.cases.some((item) => BACKGROUND_PUBLISH_STAGES.has(String(item.current_stage || "").toLowerCase()));
 }
 
 async function createCase(event) {

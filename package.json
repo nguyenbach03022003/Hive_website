@@ -7,6 +7,7 @@
     "setup:mysql": "node ops/setup-mysql.mjs",
     "start": "node run-stack.mjs",
     "start:workflow": "node apps/workflow/server.mjs",
+    "start:bee-worker": "node apps/workflow/bee-worker.mjs",
     "start:website": "node apps/website/server.mjs",
     "build:pages": "node apps/website/build-pages.mjs"
   },

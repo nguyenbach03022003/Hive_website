@@ -51,6 +51,31 @@ create table if not exists workflow_events (
   index idx_workflow_events_case_id (case_id)
 );
 
+create table if not exists sources (
+  id bigint unsigned not null auto_increment primary key,
+  workflow_case_id bigint unsigned null,
+  source_path varchar(1024) not null unique,
+  raw_source_path varchar(1024) not null default '',
+  file_name varchar(255) not null,
+  title varchar(255) not null default '',
+  source_type varchar(64) not null default 'source',
+  metadata_json json not null,
+  content mediumtext not null,
+  content_sha256 char(64) not null,
+  file_size bigint unsigned not null default 0,
+  file_mtime datetime(3) not null,
+  bee_status varchar(32) not null default 'pending',
+  bee_attempts int unsigned not null default 0,
+  bee_last_error text,
+  bee_processed_at datetime(3) null,
+  created_at datetime(3) not null,
+  updated_at datetime(3) not null,
+  constraint fk_sources_workflow_case foreign key (workflow_case_id) references workflow_cases(id) on delete set null,
+  index idx_sources_workflow_case_id (workflow_case_id),
+  index idx_sources_bee_status (bee_status),
+  index idx_sources_updated_at (updated_at)
+);
+
 create table if not exists knowledge_items (
   id bigint unsigned not null auto_increment primary key,
   slug varchar(255) not null unique,
@@ -65,6 +90,16 @@ create table if not exists knowledge_items (
   source_path varchar(1024) not null unique,
   updated_at datetime(3) not null,
   index idx_knowledge_items_updated_at (updated_at)
+);
+
+create table if not exists knowledge_item_sources (
+  knowledge_item_id bigint unsigned not null,
+  source_id bigint unsigned not null,
+  created_at datetime(3) not null,
+  primary key (knowledge_item_id, source_id),
+  constraint fk_knowledge_item_sources_item foreign key (knowledge_item_id) references knowledge_items(id) on delete cascade,
+  constraint fk_knowledge_item_sources_source foreign key (source_id) references sources(id) on delete cascade,
+  index idx_knowledge_item_sources_source_id (source_id)
 );
 
 create table if not exists chat_sessions (

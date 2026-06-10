@@ -17,6 +17,7 @@ paths:
   website_server: "apps/website/server.mjs"
   website_build: "apps/website/build-pages.mjs"
   knowledge_pages_root: "apps/website/knowledge"
+  knowledge_page_pattern: "apps/website/knowledge/<slug>/index.html"
   database_file: "mysql://DB_HOST:DB_PORT/DB_NAME#knowledge_items"
   style_search_roots:
     - "apps/website"
@@ -30,3 +31,14 @@ artifacts:
 
 messages:
   completion_template: "Published [filename] with [N] file write(s). Verified: [checks]. Remaining risk: [risk]."
+  response_template: |
+    DECISION: [PUBLISH | REPAIR | SKIP | BLOCK]
+    REASON: [one concise paragraph]
+
+    [zero or more coding_agent_tool blocks]
+
+    PROGRESS STATUS
+    1: [COMPLETE or blank]
+    2: [COMPLETE or blank]
+    ...
+    STATUS: [CONTINUE | COMPLETE]

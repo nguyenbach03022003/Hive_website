@@ -127,6 +127,7 @@ node run-stack.mjs --daemon
 ```
 
 Daemon logs and PID files are written under `workspace/report/`.
+On Windows, Bee Agent output is streamed in a separate terminal titled `HIVE Bee Agent Logs`.
 
 ## Individual Servers
 
@@ -161,7 +162,8 @@ Typical document flow:
 3. PR_Agent reviews the draft and writes review reports to `workspace/report/`.
 4. Approved synthesis is written to `workspace/wiki/synthesis/`.
 5. Hive_Agent stages content for `llm_wiki`.
-6. Bee_Agent publishes a knowledge item and generated website page.
+6. A separate Bee worker watches `workspace/llm_wiki/projects/hive-web/wiki/sources` for the newly generated source.
+7. Bee_Agent receives that source as its prompt context and publishes a knowledge item and generated website page.
 
 Generated website pages live under `apps/website/knowledge/`.
 

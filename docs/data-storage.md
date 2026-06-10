@@ -128,6 +128,16 @@ Columns:
 
 Bee_Agent and related publish helpers insert or update this table. `apps/website/build-pages.mjs` reads it to regenerate static pages.
 
+### `sources`
+
+Stores each generated `llm_wiki/wiki/sources` document as a queryable database record. It includes the workflow case reference, source and raw paths, parsed frontmatter metadata, full Markdown content, SHA-256 hash, file size, modification timestamps, and Bee processing state.
+
+Every 60 seconds, the Bee worker compares source file paths and SHA-256 hashes against this table. Missing, changed, or `pending` rows are processed sequentially. Successful rows become `published`; failed rows wait for a content change before retrying.
+
+### `knowledge_item_sources`
+
+Many-to-many reference table connecting published `knowledge_items` rows to their canonical `sources` rows.
+
 ### `chat_sessions`
 
 Stores Ask Agent chat sessions per user.
@@ -354,4 +364,3 @@ npm run build:pages
 This reads `knowledge_items` and writes static HTML into `apps/website/knowledge/`.
 
 Regeneration does not recreate raw notes, draft notes, reports, handoffs, traces, or chat history.
-

@@ -101,7 +101,37 @@ For synthesis-like markdown:
 3. If the source is outside `workspace/wiki/synthesis/`, write a canonical copy to `workspace/wiki/synthesis/<date>-<slug>.md`.
 4. If the source is already inside `workspace/wiki/synthesis/`, update that file only when normalization or metadata repair is required.
 5. Confirm the website sync/build path can import `type`, `name`, `status`, `tags`, `project`, `chip`, body, and source path.
-6. Prefer running or relying on the existing sync/build pipeline. Emit generated `apps/website/knowledge/<slug>/index.html` only when the runner cannot execute build commands.
+6. Decide whether the current graph node should be published, repaired, skipped, or blocked.
+7. Repair semantic issues before publishing: stale `related` references, unresolved wikilinks, invalid metadata arrays, missing title, missing derivable summary, and bodies too thin to be useful.
+8. If the source is valid but the parser/build pipeline cannot preserve or render its fields, use `read_file` or `search_repo` to inspect the relevant pipeline code, then patch the narrow pipeline code before publishing.
+9. If the node is valid, emit `sync_graph_node`; then author the complete `apps/website/knowledge/<slug>/index.html` with `write_file`. The server refreshes only the marked Library navigation and right-side TOC regions.
+   Use the exact slug/path returned by `sync_graph_node`; never derive the website slug from the source filename.
+10. Do not use `publish_graph_node` or `run_build_or_sync` for normal website pages. Those tools are legacy fallback only.
+11. Verify the generated page with `verify_page`.
+
+### Agent-Authored Page
+
+When writing `apps/website/knowledge/<slug>/index.html`:
+
+- Include a complete HTML document with `<!-- HIVE:BEE_PAGE -->`.
+- Bee owns the head, CSS, header, center layout, article, footer, scripts, highlights, tables, diagrams, and content-specific interactions.
+- Include exactly one `HIVE:LIBRARY:START/END` marker region and one `HIVE:TOC:START/END` marker region.
+- Put each marker pair directly at the page layout level. Never wrap a marker region in another `<aside>`; the server inserts the complete rail `<aside>`.
+- The server replaces only those two regions. Do not target `.wiki__left`, `.sidenav`, `.wiki__right`, or `.toc` in Bee CSS.
+- Add stable `id` attributes to every `h2` and `h3`; the server reads them for TOC links without editing Bee's center content.
+- Use `h2` and `h3` for sections. Bee assigns their IDs; the server only reads them to build the right-side TOC.
+- New page classes are allowed when their selectors are defined in page-local `<style>` or `/styles.css`.
+- Do not link to repository files under `workspace/`; use website routes where links are required.
+
+### Agent-Authored Page Quality
+
+Every generated knowledge page must be useful to read, not only valid HTML:
+
+- Include at least one highlight/callout block for the main takeaway, risk, decision rule, or constraint.
+- Build a usable right-side table of contents with links to at least two main sections when the page has more than one section.
+- Use a table when the source contains structured comparisons, states, stages, parameters, categories, triggers, conditions, pros/cons, or design dimensions.
+- Keep the page technical and work-focused. Do not use decorative marketing hero layouts.
+- Prefer compact section headings, dense lists, comparison grids, and tables over long undifferentiated prose.
 
 ### Code And Content Rules
 
@@ -120,8 +150,9 @@ After writing:
 2. Compare structure against a nearby source or generated file.
 3. Confirm required metadata is present.
 4. Confirm `tags` remain an array and include issue-specific tags from the synthesis.
-5. Run the available test, sync, or build command when the environment allows it.
-6. Report changed files, verification performed, and any remaining risk.
+5. Run the available sync command when the environment allows it, then write the generated page.
+6. Verify the generated page exists, is readable, has a semantic title, has substantial body content, and preserves source metadata before marking a graph node `COMPLETE`.
+7. Report changed files, verification performed, and any remaining risk.
 
 Use this result format:
 

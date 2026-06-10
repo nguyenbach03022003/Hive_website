@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { closePool, query } from "../../shared/mysql.mjs";
@@ -388,8 +388,26 @@ function knowledgeNav(items, currentSlug) {
   }).join("");
 }
 
-function tocHtml(item) {
-  const headings = collectHeadings(stripSourceWrapper(item.body || ""));
+function collectHtmlHeadings(html = "", requireId = false) {
+  return [...String(html).matchAll(/<h([23])\b([^>]*)>([\s\S]*?)<\/h\1>/gi)].map((match) => {
+    const idMatch = match[2].match(/\bid=["']([^"']+)["']/i);
+    if (requireId && !idMatch) return null;
+    return {
+      level: Number(match[1]),
+      title: match[3].replace(/<[^>]+>/g, "").trim(),
+      id: idMatch?.[1] || htmlId(match[3]),
+    };
+  }).filter((heading) => heading?.title);
+}
+
+function addHeadingIds(html = "") {
+  return String(html).replace(/<h([23])\b([^>]*)>([\s\S]*?)<\/h\1>/gi, (full, level, attributes, content) => {
+    if (/\bid=["'][^"']+["']/i.test(attributes)) return full;
+    return `<h${level}${attributes} id="${htmlId(content)}">${content}</h${level}>`;
+  });
+}
+
+function tocHtml(headings) {
   if (!headings.length) return '<span class="toc__empty">No headings</span>';
   return headings.map((heading) => {
     const indent = heading.level === 3 ? " toc__link--child" : "";
@@ -419,11 +437,86 @@ function itemLabel(item) {
   return item.project || item.chip || allTags(item)[0] || "knowledge";
 }
 
+const BEE_PAGE_MARKER = "<!-- HIVE:BEE_PAGE -->";
+const LIBRARY_START = "<!-- HIVE:LIBRARY:START -->";
+const LIBRARY_END = "<!-- HIVE:LIBRARY:END -->";
+const TOC_START = "<!-- HIVE:TOC:START -->";
+const TOC_END = "<!-- HIVE:TOC:END -->";
+
+function libraryRailHtml(item, items) {
+  return `${LIBRARY_START}
+    <aside class="wiki__left">
+      <div class="sidenav__group">
+        <div class="sidenav__heading">Knowledge Library</div>
+        <ul class="sidenav__list">
+          ${knowledgeNav(items, item.slug)}
+        </ul>
+      </div>
+      <div class="sidenav__group">
+        <div class="sidenav__heading">Database</div>
+        <ul class="sidenav__list">
+          <li><a href="/#database">Schema</a></li>
+          <li><a href="/#synthesis">Collections</a></li>
+        </ul>
+      </div>
+    </aside>
+    ${LIBRARY_END}`;
+}
+
+function tocRailHtml(headings) {
+  return `${TOC_START}
+    <aside class="wiki__right">
+      <div class="toc">
+        <div class="toc__heading">On this page</div>
+        ${tocHtml(headings)}
+      </div>
+    </aside>
+    ${TOC_END}`;
+}
+
+function replaceManagedRegion(html, startMarker, endMarker, replacement) {
+  const start = html.indexOf(startMarker);
+  const end = html.indexOf(endMarker, start + startMarker.length);
+  if (start === -1 || end === -1) return null;
+  return html.slice(0, start) + replacement + html.slice(end + endMarker.length);
+}
+
+function tagDepthBeforeMarker(html, tagName, marker) {
+  const markerIndex = html.indexOf(marker);
+  if (markerIndex === -1) return -1;
+  const tokens = html.slice(0, markerIndex).match(new RegExp(`<\\/?${tagName}\\b[^>]*>`, "gi")) || [];
+  return tokens.reduce((depth, token) => depth + (/^<\//.test(token) ? -1 : 1), 0);
+}
+
+function managedRailsAreTopLevel(html) {
+  return tagDepthBeforeMarker(html, "aside", LIBRARY_START) === 0
+    && tagDepthBeforeMarker(html, "aside", LIBRARY_END) === 0
+    && tagDepthBeforeMarker(html, "aside", TOC_START) === 0
+    && tagDepthBeforeMarker(html, "aside", TOC_END) === 0;
+}
+
+function updateBeePageRails(html, item, items) {
+  if (!managedRailsAreTopLevel(html)) return null;
+  const mainMatch = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+  const mainHtml = mainMatch?.[1] || "";
+  const headings = collectHtmlHeadings(mainHtml, true);
+  const withLibrary = replaceManagedRegion(
+    html,
+    LIBRARY_START,
+    LIBRARY_END,
+    libraryRailHtml(item, items),
+  );
+  if (withLibrary === null) return null;
+  return replaceManagedRegion(withLibrary, TOC_START, TOC_END, tocRailHtml(headings));
+}
+
 function renderPage(item, items) {
   const linkIndex = buildLinkIndex(items);
   const displayTitle = deriveDisplayTitle(item);
   const displaySummary = deriveDisplaySummary(item);
   const displayBody = stripSourceWrapper(item.body || "");
+  const articleHtml = markdownToArticleHtml(displayBody, linkIndex);
+  const articleHeadings = collectHtmlHeadings(articleHtml);
   const parsedTags = allTags(item);
   const tags = renderTagChips(parsedTags);
   const currentIndex = Math.max(0, items.findIndex((entry) => entry.slug === item.slug));
@@ -449,6 +542,7 @@ function renderPage(item, items) {
   <script src="/theme.js" defer></script>
 </head>
 <body data-knowledge="${escapeHtml(item.slug)}">
+  ${BEE_PAGE_MARKER.replace("BEE", "SERVER")}
   <div class="reading-progress"><div class="reading-progress__bar"></div></div>
   <header class="topbar">
     <a class="brand" href="/#top" aria-label="HIVE_WEB Knowledge Base">
@@ -466,21 +560,7 @@ function renderPage(item, items) {
     </div>
   </header>
   <div class="wiki">
-    <aside class="wiki__left">
-      <div class="sidenav__group">
-        <div class="sidenav__heading">Knowledge Library</div>
-        <ul class="sidenav__list">
-          ${knowledgeNav(items, item.slug)}
-        </ul>
-      </div>
-      <div class="sidenav__group">
-        <div class="sidenav__heading">Database</div>
-        <ul class="sidenav__list">
-          <li><a href="/#database">Schema</a></li>
-          <li><a href="/#synthesis">Collections</a></li>
-        </ul>
-      </div>
-    </aside>
+    ${libraryRailHtml(item, items)}
 
     <main class="wiki__main">
       <header class="wiki__head">
@@ -527,7 +607,7 @@ function renderPage(item, items) {
       </aside>
 
       <article class="prose">
-        ${markdownToArticleHtml(displayBody, linkIndex)}
+        ${articleHtml}
       </article>
 
       ${relatedItems.length ? `
@@ -545,12 +625,7 @@ function renderPage(item, items) {
       ` : ""}
     </main>
 
-    <aside class="wiki__right">
-      <div class="toc">
-        <div class="toc__heading">On this page</div>
-        ${tocHtml(item)}
-      </div>
-    </aside>
+    ${tocRailHtml(articleHeadings)}
   </div>
 
   <footer class="footer">
@@ -583,7 +658,17 @@ try {
     } catch {}
     const pageDir = resolve(knowledgeDir, item.slug);
     mkdirSync(pageDir, { recursive: true });
-    writeFileSync(resolve(pageDir, "index.html"), renderPage(item, rows), "utf8");
+    const pagePath = resolve(pageDir, "index.html");
+    const currentPage = existsSync(pagePath) ? readFileSync(pagePath, "utf8") : "";
+    if (currentPage.includes(BEE_PAGE_MARKER)) {
+      const updatedBeePage = updateBeePageRails(currentPage, item, rows);
+      if (updatedBeePage === null) {
+        throw new Error(`Bee page has invalid managed rail markers: ${pagePath}`);
+      }
+      writeFileSync(pagePath, updatedBeePage, "utf8");
+    } else {
+      writeFileSync(pagePath, renderPage(item, rows), "utf8");
+    }
   }
 
   console.log(`Built ${rows.length} knowledge pages in apps/website/knowledge`);

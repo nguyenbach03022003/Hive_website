@@ -22,17 +22,24 @@ function start(name, command, args, options = {}) {
     const wrapperPath = resolve(REPORT_DIR, `${name}.daemon.ps1`);
     const envLines = Object.entries(options.env || {})
       .map(([key, value]) => `$env:${key}=${psQuote(value)}`);
+    const outputRedirect = options.visibleTerminal
+      ? ""
+      : ` 1>> ${psQuote(outLog)} 2>> ${psQuote(errLog)}`;
     const scriptLines = [
       ...envLines,
+      ...(options.visibleTerminal ? [`$Host.UI.RawUI.WindowTitle=${psQuote(options.windowTitle || name)}`] : []),
       `Set-Location ${psQuote(ROOT)}`,
       `Set-Content -Path ${psQuote(pidFile)} -Value $PID -Encoding ascii`,
-      `& ${psQuote(command)} ${args.map((value) => psQuote(value)).join(" ")} 1>> ${psQuote(outLog)} 2>> ${psQuote(errLog)}`,
+      `& ${psQuote(command)} ${args.map((value) => psQuote(value)).join(" ")}${outputRedirect}`,
     ];
     writeFileSync(wrapperPath, `${scriptLines.join("\r\n")}\r\n`, "utf8");
-    const result = spawnSync("cmd", ["/c", "start", "\"\"", "/b", "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", wrapperPath], {
+    const startArgs = ["/c", "start", options.windowTitle || ""];
+    if (!options.visibleTerminal) startArgs.push("/b");
+    startArgs.push("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", wrapperPath);
+    const result = spawnSync("cmd", startArgs, {
       cwd: ROOT,
       encoding: "utf8",
-      windowsHide: true,
+      windowsHide: !options.visibleTerminal,
       stdio: "ignore",
     });
     if (result.status !== 0) {
@@ -80,6 +87,10 @@ const nodeCmd = process.execPath;
 const workflow = start("workflow", nodeCmd, [resolve(ROOT, "apps", "workflow", "server.mjs")], {
   env: { PORT: WORKFLOW_PORT, LLM_WIKI_API_TOKEN: process.env.LLM_WIKI_API_TOKEN || "mindhive-local-token" },
 });
+const beeWorker = start("bee-worker", nodeCmd, [resolve(ROOT, "apps", "workflow", "bee-worker.mjs")], {
+  visibleTerminal: true,
+  windowTitle: "HIVE Bee Agent Logs",
+});
 const website = start("website", nodeCmd, [resolve(ROOT, "apps", "website", "server.mjs")], {
   env: { PORT: WEB_PORT, WORKFLOW_SERVER_BASE: `http://127.0.0.1:${WORKFLOW_PORT}` },
 });
@@ -91,6 +102,7 @@ if (DAEMON) {
       {
         startedAt: new Date().toISOString(),
         workflow: { pid: workflow.pid, port: WORKFLOW_PORT },
+        beeWorker: { pid: beeWorker.pid },
         website: { pid: website.pid, port: WEB_PORT },
       },
       null,
@@ -98,13 +110,14 @@ if (DAEMON) {
     ) + "\n",
     "utf8",
   );
-  console.log(`Daemonized stack. Workflow PID=${workflow.pid} Website PID=${website.pid}`);
+  console.log(`Daemonized stack. Workflow PID=${workflow.pid} Bee worker PID=${beeWorker.pid} Website PID=${website.pid}`);
   process.exit(0);
 }
 
 function shutdown(signal) {
   console.log(`Stopping stack on ${signal}...`);
   workflow.kill();
+  beeWorker.kill();
   website.kill();
 }
 

@@ -20,6 +20,10 @@ Do not create a separate application, one-off visual system, or duplicate conten
 
 ## 2. Execution Steps
 
+Each invocation is stateless. The host provides the complete source graph, one current source file,
+and the graph progress in every prompt. Never depend on previous conversation messages. Process only
+the current graph node, then return the complete progress block.
+
 ### Step 1 - Ingest
 
 1. Load `config.yaml`.
@@ -64,7 +68,13 @@ Write in this order:
 2. canonical publish content under `workspace/llm_wiki/projects/hive-web/wiki/`, when available
 3. data or index files that reference the content
 4. parser or build code only when the current pipeline cannot read the required shape
-5. generated pages only when the host cannot run the existing build path
+5. complete Bee-authored pages under `apps/website/knowledge/<slug>/index.html`
+
+Write the complete `apps/website/knowledge/<slug>/index.html` returned by `sync_graph_node`; do not derive the slug from the source filename.
+Include the Bee page marker and the two managed Library/TOC marker regions. Bee owns every other part of the page, including CSS, highlights,
+tables, diagrams, header, center layout, footer, and interactions. Never target the server-owned Library or TOC rail selectors.
+Add stable IDs to every h2/h3 so the server can build TOC links without modifying the Bee-authored center.
+Place Library and TOC marker pairs directly in the layout. Do not wrap either pair in an `<aside>` because the server inserts the complete rail element.
 
 All file writes must use the `coding_agent_tool` protocol defined in `tools.md`.
 Emit complete file contents, not diffs.
@@ -98,6 +108,7 @@ When given accepted synthesis markdown:
 - preserve `tags` as an array
 - preserve renderable `[[wikilinks]]` and publish the source page together with its `related` pages and linked `llm_wiki` pages when they already exist
 - rely on the `llm_wiki page -> MySQL knowledge_items -> apps/website/knowledge` flow
+- author the complete `apps/website/knowledge/<slug>/index.html`; reserve only the marked Library and TOC regions for the server
 - avoid editing `apps/website/styles.css`, `apps/website/index.html`, `apps/website/app.js`, `apps/website/server.mjs`, or `apps/website/build-pages.mjs` unless the current pipeline cannot publish the requested content
 
 ---

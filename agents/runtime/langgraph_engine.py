@@ -32,7 +32,7 @@ from runner import (  # type: ignore[import-not-found]
     FixtureClient,
     RunnerConfig,
     build_coding_system_prompt,
-    build_coding_tool_outputs,
+    build_coding_agent_user_prompt,
     build_default_config,
     coding_agent_observation_paths,
     coding_agent_report_path,
@@ -40,13 +40,17 @@ from runner import (  # type: ignore[import-not-found]
     delete_coding_agent_state,
     execute_coding_agent_tool_calls,
     extract_coding_agent_tool_calls,
-    fallback_publish_synthesis_to_website,
     format_repo_relative_or_absolute,
+    get_source_graph,
     is_relative_to,
+    merge_source_graph_progress,
     normalize_synthesis_frontmatter,
     parse_coding_agent_status,
+    parse_coding_agent_progress,
     read_file,
     render_coding_agent_report,
+    resolve_coding_target_path,
+    refresh_source_graph_progress,
     save_text,
     summarize_coding_turn,
     verify_coding_agent_outputs,
@@ -105,15 +109,7 @@ def build_initial_graph_state(
     write_output: bool,
     max_turns: int,
 ) -> GraphState:
-    initial_user_message = (
-        "PR_Agent accepted this synthesis. Execute the smallest useful closed-loop "
-        "website update for the repository. First decide the minimal repository "
-        "changes, then emit coding_agent_tool write_file calls for every file that "
-        "should change, and include a concise verification summary in normal text. "
-        "Use `STATUS: CONTINUE` when you expect another observation turn. "
-        "Use `STATUS: COMPLETE` when the task is finished.\n\n"
-        f"{synthesis_content}"
-    )
+    initial_user_message = ""
     state_payload: dict[str, object] = {
         "task": "publish knowledge",
         "source_file": format_repo_relative_or_absolute(synthesis_path),
@@ -126,17 +122,17 @@ def build_initial_graph_state(
         "turns": [],
         "verification": [],
         "diagnostics": [],
+        "tool_observations": [],
         "published_page": None,
+        "source_graph": [],
+        "graph_progress": {},
         "status": "running",
         "runtime": "langgraph",
     }
     return {
         "synthesis_path": str(synthesis_path),
         "synthesis_content": synthesis_content,
-        "system_prompt": build_coding_system_prompt(
-            config,
-            build_coding_tool_outputs(config, synthesis_path, synthesis_content, turn=1),
-        ),
+        "system_prompt": build_coding_system_prompt(config),
         "initial_user_message": initial_user_message,
         "write_output": write_output,
         "max_turns": max_turns,
@@ -159,34 +155,19 @@ def build_initial_graph_state(
 
 def build_user_message(state: GraphState, config: RunnerConfig) -> str:
     synthesis_path = Path(state["synthesis_path"]).resolve()
-    current_source_path = next(
-        (
-            Path(path).resolve()
-            for path in reversed(state["all_written_paths"])
-            if is_relative_to(Path(path).resolve(), config.synthesis_dir)
-        ),
+    progress = state["state_payload"].get("graph_progress", {})
+    if not isinstance(progress, dict):
+        progress = {}
+    tool_observations = state["state_payload"].get("tool_observations", [])
+    if not isinstance(tool_observations, list):
+        tool_observations = []
+    user_message, _, _ = build_coding_agent_user_prompt(
+        config,
         synthesis_path,
-    )
-    current_source_content = read_file(current_source_path) if current_source_path.exists() else state["synthesis_content"]
-
-    user_message = state["initial_user_message"]
-    if state["turn_observations"]:
-        user_message += "\n\n--- PREVIOUS EXECUTION OBSERVATIONS ---\n" + "\n".join(state["turn_observations"])
-        user_message += (
-            "\nReview the observations. If more repository changes are required, emit only the next minimal "
-            "coding_agent_tool write_file calls and respond with `STATUS: CONTINUE`. If the task is done, "
-            "respond with `STATUS: COMPLETE` and no further tool calls."
-        )
-
-    user_message += (
-        "\n\n--- CURRENT REPO OBSERVATION ---\n"
-        + build_coding_tool_outputs(
-            config,
-            current_source_path,
-            current_source_content or state["synthesis_content"],
-            changed_paths=[Path(path) for path in state["all_written_paths"]],
-            turn=state["turn"],
-        )
+        state["synthesis_content"],
+        progress={str(key): str(value) for key, value in progress.items()},
+        tool_observations=[str(item) for item in tool_observations],
+        turn=state["turn"],
     )
     return user_message
 
@@ -205,7 +186,7 @@ def create_coding_graph(client: BaseClient, config: RunnerConfig):
 
     def call_model(state: GraphState) -> dict[str, object]:
         output = client.generate(
-            model="deepseek-v4-pro",
+            model="deepseek-v4-flash",
             system_prompt=state["system_prompt"],
             user_message=state["user_message"],
             temperature=0.1,
@@ -224,47 +205,60 @@ def create_coding_graph(client: BaseClient, config: RunnerConfig):
         tool_calls, diagnostics = extract_coding_agent_tool_calls(state["latest_output"])
         all_diagnostics = [*state["all_diagnostics"], *diagnostics]
         status = parse_coding_agent_status(state["latest_output"])
+        source_graph = get_source_graph(config, synthesis_path, synthesis_content)
+        graph_progress = state_payload.get("graph_progress", {})
+        if not isinstance(graph_progress, dict):
+            graph_progress = {}
+        graph_progress = {str(key): str(value) for key, value in graph_progress.items()}
+        current_node = next(
+            (node for node in source_graph if graph_progress.get(str(node["id"])) != "COMPLETE"),
+            None,
+        )
+        current_node_path = synthesis_path
+        if current_node is not None:
+            resolved_current = resolve_coding_target_path(str(current_node.get("path") or ""))
+            if resolved_current is not None:
+                current_node_path = resolved_current
+        reported_progress = parse_coding_agent_progress(
+            state["latest_output"],
+            {str(node["id"]) for node in source_graph},
+        )
+        graph_progress = merge_source_graph_progress(
+            graph_progress,
+            reported_progress,
+            str(current_node["id"]) if current_node else None,
+        )
         turn_written_paths: list[Path] = []
         used_fallback = state["used_fallback"]
 
-        if not tool_calls and state["turn"] == 1:
-            auto_published_page = fallback_publish_synthesis_to_website(
-                config,
-                synthesis_path,
-                synthesis_content,
-                write_output,
+        if tool_calls:
+            turn_written_paths, new_observations = execute_coding_agent_tool_calls(
+                tool_calls,
+                write_output=write_output,
+                config=config,
+                synthesis_path=current_node_path,
+                synthesis_content=synthesis_content,
             )
-            used_fallback = True
-            if auto_published_page:
+            tool_observations = state_payload.get("tool_observations", [])
+            if not isinstance(tool_observations, list):
+                tool_observations = []
+            state_payload["tool_observations"] = [*tool_observations, *new_observations][-24:]
+            publish_tools = {"sync_graph_node", "publish_graph_node", "run_build_or_sync"}
+            if any(call["tool"] in publish_tools for call in tool_calls):
                 commands_run = state_payload.setdefault("commands_run", [])
                 if isinstance(commands_run, list):
-                    commands_run.extend(["sync_synthesis", "build-pages"])
-                turn_written_paths = [synthesis_path, auto_published_page]
-        elif tool_calls:
-            turn_written_paths = execute_coding_agent_tool_calls(tool_calls, write_output=write_output)
-            should_attempt_publish = (
-                any(is_relative_to(path, config.synthesis_dir) and is_relative_to(path, REPO_ROOT) for path in turn_written_paths)
-                or (is_relative_to(synthesis_path, config.synthesis_dir) and is_relative_to(synthesis_path, REPO_ROOT))
-            )
-            wrote_generated_page = any(is_relative_to(path, config.website_dir / "knowledge") for path in turn_written_paths)
-            if should_attempt_publish and not wrote_generated_page:
-                commands_run = state_payload.setdefault("commands_run", [])
-                if isinstance(commands_run, list):
-                    commands_run.extend(["sync_synthesis", "build-pages"])
-                source_path = next(
-                    (path for path in turn_written_paths if is_relative_to(path, config.synthesis_dir)),
-                    synthesis_path,
-                )
-                source_content = read_file(source_path) if source_path.exists() else synthesis_content
-                if source_content:
-                    auto_published_page = fallback_publish_synthesis_to_website(
-                        config,
-                        source_path,
-                        source_content,
-                        write_output,
+                    commands_run.extend(
+                        call["tool"] for call in tool_calls if call["tool"] in publish_tools
                     )
-                    if auto_published_page and auto_published_page not in turn_written_paths:
-                        turn_written_paths.append(auto_published_page)
+            published_candidate = next(
+                (
+                    path for path in turn_written_paths
+                    if is_relative_to(path, config.website_dir / "knowledge") and path.name == "index.html"
+                ),
+                None,
+            )
+            if published_candidate:
+                auto_published_page = published_candidate
 
         all_written_paths = unique_paths([Path(path) for path in state["all_written_paths"]] + turn_written_paths)
         turn_checks = verify_coding_agent_outputs(turn_written_paths)
@@ -276,6 +270,7 @@ def create_coding_graph(client: BaseClient, config: RunnerConfig):
             auto_published_page=auto_published_page,
         )
         observations = [*state["turn_observations"], turn_observation]
+        graph_progress = refresh_source_graph_progress(config, source_graph, graph_progress)
 
         state_turn = {
             "turn": state["turn"],
@@ -283,6 +278,7 @@ def create_coding_graph(client: BaseClient, config: RunnerConfig):
             "files_written": [format_repo_relative_or_absolute(path) for path in turn_written_paths],
             "verification": turn_checks,
             "diagnostics": diagnostics,
+            "observations": [str(item) for item in (state_payload.get("tool_observations") or [])][-6:],
             "status": status or "STOP",
         }
         turns = state_payload.setdefault("turns", [])
@@ -294,12 +290,24 @@ def create_coding_graph(client: BaseClient, config: RunnerConfig):
         state_payload["published_page"] = (
             format_repo_relative_or_absolute(auto_published_page) if auto_published_page else None
         )
-        state_payload["status"] = "running" if status == "CONTINUE" and state["turn"] < state["max_turns"] else "verifying"
+        state_payload["source_graph"] = source_graph
+        state_payload["graph_progress"] = graph_progress
+        observation_tools = {"get_source_graph", "read_file", "list_files", "search_repo"}
+        requested_observation = any(call["tool"] in observation_tools for call in tool_calls)
+        should_continue = status == "CONTINUE" or requested_observation or (bool(tool_calls) and status != "COMPLETE")
+        state_payload["status"] = "running" if should_continue and state["turn"] < state["max_turns"] else "verifying"
 
         if write_output:
             write_coding_agent_state(coding_agent_state_path(config, synthesis_path), state_payload)
 
-        finished = status != "CONTINUE" or state["turn"] >= state["max_turns"]
+        graph_complete = bool(source_graph) and all(
+            graph_progress.get(str(node["id"])) == "COMPLETE" for node in source_graph
+        )
+        if status == "COMPLETE" and not graph_complete:
+            all_diagnostics.append("Bee_Agent returned STATUS: COMPLETE before every graph node was marked COMPLETE.")
+        finished = status == "COMPLETE" or (
+            not should_continue
+        ) or state["turn"] >= state["max_turns"]
         return {
             "latest_tool_calls": tool_calls,
             "latest_diagnostics": diagnostics,
@@ -366,6 +374,8 @@ def run_coding_agent_langgraph(
         synthesis_content = normalized_synthesis_content
 
     print(f"--- Running Bee_Agent via LangGraph on accepted synthesis: {synthesis_path} ---")
+    source_graph = get_source_graph(config, synthesis_path, synthesis_content)
+    max_turns = max(max_turns, len(source_graph))
     initial_state = build_initial_graph_state(
         config,
         synthesis_path,
@@ -373,6 +383,8 @@ def run_coding_agent_langgraph(
         write_output=write_output,
         max_turns=max_turns,
     )
+    initial_state["state_payload"]["source_graph"] = source_graph
+    initial_state["state_payload"]["graph_progress"] = refresh_source_graph_progress(config, source_graph)
     state_path = coding_agent_state_path(config, synthesis_path)
     if write_output:
         write_coding_agent_state(state_path, initial_state["state_payload"])

@@ -396,6 +396,9 @@ let currentTab = 'manifest';
 let autoOn = true;
 let findMatches = [];
 let findIdx = -1;
+const previewScrollState = new Map();
+let previewRenderKey = '';
+let previewRenderedViewKey = '';
 const SERVER_API = location.protocol === 'http:' || location.protocol === 'https:' ? '/api/traces' : null;
 let serverPollMs = 1000;
 
@@ -658,6 +661,10 @@ function renderPreview(call) {
   const req  = call.request||{};
   const resp = call.response||{};
   const pw = document.getElementById('preview-wrap');
+  const viewKey = `${selectedRunId||''}:${call.call_index}`;
+  const renderKey = `${viewKey}:${JSON.stringify([req.user_message, req.system_prompt, resp.response_text, resp.duration_ms, req.model, req.temperature])}`;
+  if (previewRenderKey === renderKey) return;
+  rememberPreviewScroll(previewRenderedViewKey, pw);
   let h = '';
   h += `<div class="sec-lbl">call #${call.call_index} — preview</div>`;
   h += field('request tok', reqTok(req), 'num');
@@ -669,35 +676,60 @@ function renderPreview(call) {
   h += field('engine', req.engine||'—', '');
   h += '<div class="divider"></div>';
   if (req.user_message) {
-    h += pblock('user message', reqTok(req)+' tok', esc(req.user_message));
+    h += pblock('user-message', 'user message', reqTok(req)+' tok', esc(req.user_message));
   }
   if (req.system_prompt) {
     const sysShort = req.system_prompt.length > 500 ? req.system_prompt.slice(0,500)+'…' : req.system_prompt;
-    h += pblock('system prompt', '', esc(sysShort));
+    h += pblock('system-prompt', 'system prompt', '', esc(sysShort));
   }
   if (resp.response_text) {
-    h += pblock('response text', respTok(resp)+' tok', esc(resp.response_text));
+    h += pblock('response-text', 'response text', respTok(resp)+' tok', esc(resp.response_text));
   } else {
-    h += `<div class="pblock"><div class="pblock-title" style="color:var(--coral)">response<span></span></div><div class="pblock-body" style="color:var(--muted)">[response not yet received]</div></div>`;
+    h += `<div class="pblock"><div class="pblock-title" style="color:var(--coral)">response<span></span></div><div class="pblock-body" data-block-key="response-text" style="color:var(--muted)">[response not yet received]</div></div>`;
   }
   pw.innerHTML = h;
+  previewRenderKey = renderKey;
+  previewRenderedViewKey = viewKey;
+  restorePreviewScroll(viewKey, pw);
+}
+
+function rememberPreviewScroll(viewKey, pw) {
+  if (!viewKey || !pw) return;
+  const blocks = {};
+  pw.querySelectorAll('.pblock-body[data-block-key]').forEach(el => {
+    blocks[el.dataset.blockKey] = el.scrollTop;
+  });
+  previewScrollState.set(viewKey, { wrap: pw.scrollTop, blocks });
+}
+
+function restorePreviewScroll(viewKey, pw) {
+  const saved = previewScrollState.get(viewKey);
+  if (!saved) return;
+  requestAnimationFrame(() => {
+    pw.scrollTop = saved.wrap || 0;
+    pw.querySelectorAll('.pblock-body[data-block-key]').forEach(el => {
+      el.scrollTop = saved.blocks?.[el.dataset.blockKey] || 0;
+    });
+  });
 }
 
 function field(k, v, cls) {
   return `<div class="field"><span class="fk">${esc(k)}</span><span class="fv ${cls}">${esc(String(v))}</span></div>`;
 }
-function pblock(title, subtitle, bodyHtml) {
-  return `<div class="pblock"><div class="pblock-title">${esc(title)}<span>${esc(subtitle)}</span></div><div class="pblock-body">${bodyHtml}</div></div>`;
+function pblock(key, title, subtitle, bodyHtml) {
+  return `<div class="pblock"><div class="pblock-title">${esc(title)}<span>${esc(subtitle)}</span></div><div class="pblock-body" data-block-key="${esc(key)}">${bodyHtml}</div></div>`;
 }
 
 /* ─────────────────────────────────────────────
    INTERACTION
 ───────────────────────────────────────────── */
 function selectRun(id) {
+  previewRenderKey = '';
   selectedRunId = id; selectedCallIdx = null;
   renderRunList(); renderCallList(); renderDetailMeta(); renderPanels();
 }
 function selectCall(idx) {
+  previewRenderKey = '';
   selectedCallIdx = idx;
   renderCallList(); renderPanels();
 }

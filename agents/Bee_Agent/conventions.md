@@ -6,6 +6,10 @@ This file defines how CodingAgent reads the repository, formats output, and revi
 
 ## 1. Repository Discovery Rules
 
+The source graph is the execution queue. It is built from frontmatter `related` entries and body
+`[[wikilinks]]`. Every prompt contains the full graph but the body of exactly one current source file.
+Use the persisted per-node progress instead of previous conversation messages.
+
 Before writing, inspect the existing project style in this order:
 
 1. `apps/website/index.html` for structure and copy density

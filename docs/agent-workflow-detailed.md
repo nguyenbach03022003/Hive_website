@@ -255,12 +255,15 @@ HIVE_REPORT: <repo-relative-path>
 HIVE_HANDOFF: <repo-relative-path>
 LLM_WIKI_TARGET: <path>
 LLM_WIKI_MODE: <mode>
+LLM_WIKI_GENERATED: yes | no
 ```
 
 Fallbacks:
 
 - `hive_report_path`: `workspace/report/hive_ingestion_<synthesis-filename>`
 - `handoff_path`: `workspace/report/hive_handoff_<synthesis-stem>.json`
+
+`LLM_WIKI_GENERATED: yes` requires more than staging or search registration. The generated page must be readable, newer than the staged source, contain a valid title, non-trivial body and summary, preserve source provenance, and remain stable through the configured settle window. Bee_Agent does not start when this validation fails.
 - `llm_wiki_path`: `workspace/llm_wiki/projects/hive-web/raw/sources/<synthesis-filename>`
 - `llm_wiki_mode`: `file-only`
 
@@ -391,4 +394,3 @@ When debugging, inspect in this order:
 3. Case file payload from `GET /api/workflow/cases/:id`.
 4. `workspace/report/agent_traces/`.
 5. Runtime stdout/stderr logs if running daemon mode.
-

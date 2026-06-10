@@ -67,9 +67,11 @@ def build_default_config(
 
 
 def read_file(filepath: Path) -> str | None:
+    if not filepath.is_file():
+        return None
     try:
         return filepath.read_text(encoding="utf-8")
-    except FileNotFoundError:
+    except OSError:
         return None
 
 
@@ -459,6 +461,7 @@ def build_coding_tool_outputs(
         f"  llm_wiki_wiki_root: {format_repo_relative_or_absolute(config.llm_wiki_project_root / 'wiki')}\n"
         f"  website_root: {format_repo_relative_or_absolute(config.website_dir)}\n"
         f"  knowledge_pages_root: {format_repo_relative_or_absolute(config.website_dir / 'knowledge')}\n"
+        f"  knowledge_page_pattern: {format_repo_relative_or_absolute(config.website_dir / 'knowledge' / '<slug>' / 'index.html')}\n"
         f"  database_file: {format_repo_relative_or_absolute(config.database_path)}\n"
         f"- current_input:\n"
         f"  turn: {turn}\n"
@@ -481,6 +484,123 @@ def build_coding_tool_outputs(
         + f"- changed_files_since_last_turn:\n"
         + ("\n".join(changed_sections) if changed_sections else "  - [none]")
     )
+
+
+def format_source_graph_prompt(
+    graph: list[dict[str, object]],
+    progress: dict[str, str] | None = None,
+) -> str:
+    progress = progress or {}
+    lines = ["SOURCE GRAPH"]
+    for node in graph:
+        node_id = str(node["id"])
+        related = ", ".join(str(item) for item in node.get("related_ids", [])) or "none"
+        linked = ", ".join(str(item) for item in node.get("linked_ids", [])) or "none"
+        state = progress.get(node_id, "")
+        lines.extend(
+            [
+                f"{node_id}. {node['path']}",
+                f"   related: {related}",
+                f"   linked: {linked}",
+                f"   status: {state}",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def build_coding_agent_user_prompt(
+    config: RunnerConfig,
+    synthesis_path: Path,
+    synthesis_content: str,
+    *,
+    progress: dict[str, str] | None = None,
+    tool_observations: list[str] | None = None,
+    turn: int = 1,
+) -> tuple[str, list[dict[str, object]], str | None]:
+    graph = get_source_graph(config, synthesis_path, synthesis_content)
+    progress = progress or {}
+    current_node = next((node for node in graph if progress.get(str(node["id"])) != "COMPLETE"), None)
+    if current_node is None and graph:
+        current_node = graph[0]
+
+    current_content = "[source unavailable]"
+    current_id: str | None = None
+    current_path = "[source unavailable]"
+    if current_node is not None:
+        current_id = str(current_node["id"])
+        current_path = str(current_node["path"])
+        resolved = resolve_coding_target_path(current_path)
+        if resolved is not None:
+            current_content = read_file(resolved) or current_content
+
+    progress_lines = [
+        f"{node['id']}: {progress.get(str(node['id']), '')}"
+        for node in graph
+    ]
+    observation_block = "\n\n".join((tool_observations or [])[-12:]) or "[none]"
+    progress_template = "\n".join(f"{node['id']}: " for node in graph) if graph else "[empty graph]"
+    prompt = (
+        f"{format_source_graph_prompt(graph, progress)}\n\n"
+        "TOOLS\n"
+        "- get_source_graph: refresh the related/linked filename graph for the source.\n"
+        "- read_file: read one repository file before semantic repair, pipeline patch, or verification.\n"
+        "- list_files: list repository files under a directory.\n"
+        "- search_repo: search repository filenames and text for a query.\n"
+        "- write_file: write one complete repository file.\n"
+        "- sync_graph_node: sync the current graph node into knowledge_items without building HTML.\n"
+        "- publish_graph_node: legacy fallback only; avoid unless the user explicitly asks for generic builder output.\n"
+        "- run_build_or_sync: legacy fallback only; avoid unless the user explicitly asks for generic builder output.\n"
+        "- verify_page: verify a generated page path or slug exists and is readable.\n\n"
+        "TOOL OBSERVATIONS\n"
+        f"{observation_block}\n\n"
+        "CURRENT SOURCE\n"
+        f"turn: {turn}\n"
+        f"node: {current_id or '[none]'}\n"
+        f"path: {current_path}\n\n"
+        f"{current_content}\n\n"
+        "INSTRUCTIONS\n"
+        "Focus only on CURRENT SOURCE in this call. Use the graph only to understand its connections. "
+        "Do not request or process another source file in the same response. Emit `get_source_graph` if the graph must be refreshed. "
+        "Decide whether the current source should be published, repaired, skipped, or blocked. Emit `write_file` only when the current source "
+        "requires a repository change. Repair semantic issues before publish: stale `related` entries, unresolved wikilinks, invalid metadata arrays, "
+        "missing title, missing summary, or body content too thin to be useful. If the source is valid but the website parser/build pipeline cannot "
+        "represent its fields or links, author the complete knowledge page. Emit `sync_graph_node` to update `knowledge_items`, then use `write_file` "
+        "to create `apps/website/knowledge/<slug>/index.html`. Bee owns the document, head, styles, header, center layout, article presentation, footer, "
+        "and interactions. The server owns only the left Library rail and right TOC rail inside the required managed markers. Use tables, callouts, "
+        "diagrams, comparison grids, or lightweight effects when the content benefits from them. Do not use `publish_graph_node` or "
+        "`run_build_or_sync` for normal pages. Then emit `verify_page` "
+        "for the generated page. Mark the current node COMPLETE only after publish/skip/block reasoning is explicit. "
+        "End with the full progress block and one control status.\n\n"
+        "BEE PAGE CONTRACT\n"
+        "- Write the complete `apps/website/knowledge/<slug>/index.html` returned by `sync_graph_node`.\n"
+        "- Include `<!-- HIVE:BEE_PAGE -->` so the server preserves the Bee-authored page.\n"
+        "- Include exactly one `<!-- HIVE:LIBRARY:START --> ... <!-- HIVE:LIBRARY:END -->` region for the left rail.\n"
+        "- Include exactly one `<!-- HIVE:TOC:START --> ... <!-- HIVE:TOC:END -->` region for the right rail.\n"
+        "- The server replaces only those two marked regions after Bee completes; every other byte remains Bee-owned.\n"
+        "- Add stable `id` attributes to every `h2` and `h3`; the server reads them for TOC links and never edits the center content.\n"
+        "- Do not style server-owned `.wiki__left`, `.sidenav`, `.wiki__right`, or `.toc` selectors.\n"
+        "- Do not load Google Fonts, CDN assets, external scripts, or external stylesheets.\n"
+        "- Do not link browser HTML to `workspace/` filesystem paths.\n"
+        "- Preserve source metadata visibly as text and website routes, not filesystem links.\n\n"
+        "PAGE QUALITY CONTRACT\n"
+        "- Include at least one highlight/callout block for the main takeaway or risk.\n"
+        "- Include a usable right-side table of contents with links to the main sections.\n"
+        "- Use a table when the source contains comparable dimensions, states, stages, parameters, pros/cons, or categories.\n"
+        "- Use dense but readable sections: short headings, scannable lists, and no marketing hero layout.\n"
+        "- Keep the page work-focused and technical; do not use decorative hero sections or external fonts.\n\n"
+        "PROGRESS STATUS\n"
+        + ("\n".join(progress_lines) if progress_lines else "[empty graph]")
+        + "\nSTATUS: CONTINUE or STATUS: COMPLETE\n\n"
+        "REQUIRED RESPONSE TEMPLATE\n"
+        "DECISION: [PUBLISH | REPAIR | SKIP | BLOCK]\n"
+        "REASON: [one concise paragraph]\n\n"
+        "[zero or more coding_agent_tool blocks]\n\n"
+        "PROGRESS STATUS\n"
+        f"{progress_template}\n"
+        "STATUS: CONTINUE\n\n"
+        "Use plain text for the final status line. Do not bold it."
+    )
+    return prompt, graph, current_id
 
 
 class BaseClient:
@@ -833,9 +953,6 @@ def build_coding_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> 
     DESTINATION CONTRACT:
     {destination_md}
 
-    TOOL OUTPUTS (Simulated):
-    {tool_outputs}
-
     EXECUTION BEHAVIOR:
     {claude_md}
 
@@ -848,7 +965,20 @@ def build_coding_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> 
     - Use apps/website/ as the style source; do not create a separate visual style.
     - Prefer the existing llm_wiki page -> MySQL knowledge_items -> apps/website/knowledge pipeline over publishing the raw synthesis body.
     - Preserve live wiki connections: publish the selected llm_wiki page together with its related pages and existing [[wikilinks]] when those pages already exist in llm_wiki.
+    - Every user prompt starts with the complete source graph, contains exactly one current source file, and ends with the graph progress status.
+    - Treat every call as stateless. Do not depend on prior messages; use only the graph and progress block in the current prompt.
+    - Focus on the current source node only. Never process two source files in one response.
+    - Use `get_source_graph` when the source graph must be refreshed.
     - Emit file writes with fenced coding_agent_tool JSON blocks only.
+    - End with every graph node as `<id>: COMPLETE` or `<id>:` followed by `STATUS: CONTINUE` or `STATUS: COMPLETE`.
+    - The final line must be plain text exactly `STATUS: CONTINUE` or `STATUS: COMPLETE`. Do not wrap the status line in Markdown formatting.
+    - Use this response shape every turn:
+      DECISION: [PUBLISH | REPAIR | SKIP | BLOCK]
+      REASON: [one concise paragraph]
+      [zero or more coding_agent_tool blocks]
+      PROGRESS STATUS
+      <id>: [COMPLETE or blank]
+      STATUS: [CONTINUE | COMPLETE]
     - Default website target: {format_repo_relative(config.website_dir)}
 
     WORKFLOW:
@@ -1006,6 +1136,16 @@ def extract_pr_agent_tool_calls(review_output: str) -> list[dict[str, object]]:
 def extract_coding_agent_tool_calls(agent_output: str) -> tuple[list[dict[str, str]], list[str]]:
     calls: list[dict[str, str]] = []
     diagnostics: list[str] = []
+    path_optional_tools = {
+        "get_source_graph",
+        "read_file",
+        "list_files",
+        "search_repo",
+        "sync_graph_node",
+        "run_build_or_sync",
+        "publish_graph_node",
+        "verify_page",
+    }
     for match in re.finditer(r"(?ms)^```coding_agent_tool\s*\n(.*?)\n```", agent_output):
         raw_payload = match.group(1).strip()
         try:
@@ -1025,6 +1165,15 @@ def extract_coding_agent_tool_calls(agent_output: str) -> tuple[list[dict[str, s
         tool = payload.get("tool")
         path = payload.get("path")
         content = payload.get("content")
+        if isinstance(tool, str) and tool in path_optional_tools:
+            calls.append({
+                "tool": tool,
+                "path": str(path or ""),
+                "query": str(payload.get("query") or ""),
+                "node_id": str(payload.get("node_id") or ""),
+                "slug": str(payload.get("slug") or ""),
+            })
+            continue
         if not isinstance(tool, str) or not isinstance(path, str) or not isinstance(content, str):
             missing_fields = [
                 name for name, value in (("tool", tool), ("path", path), ("content", content))
@@ -1740,24 +1889,301 @@ def execute_coding_agent_tool_calls(
     tool_calls: list[dict[str, str]],
     *,
     write_output: bool,
-) -> list[Path]:
+    config: RunnerConfig | None = None,
+    synthesis_path: Path | None = None,
+    synthesis_content: str = "",
+) -> tuple[list[Path], list[str]]:
     written_paths: list[Path] = []
+    observations: list[str] = []
+    expected_page_path: Path | None = None
     for call in tool_calls:
         tool = call["tool"]
+        if tool == "get_source_graph":
+            observations.append("get_source_graph: refreshed automatically before the next model turn.")
+            continue
+        if tool == "read_file":
+            target_path = resolve_coding_target_path(call.get("path") or "")
+            if target_path is None:
+                observations.append(f"read_file: refused path outside repository: {call.get('path') or '[missing]'}")
+                continue
+            if target_path.is_dir():
+                observations.append(
+                    "read_file: path is a directory; use list_files instead: "
+                    + format_repo_relative_or_absolute(target_path)
+                )
+                continue
+            content = read_file(target_path)
+            if content is None:
+                observations.append(f"read_file: missing or unreadable: {format_repo_relative_or_absolute(target_path)}")
+                continue
+            excerpt = excerpt_text(content, 8000)
+            observations.append(
+                f"read_file: {format_repo_relative_or_absolute(target_path)}\n{excerpt}"
+            )
+            continue
+        if tool == "list_files":
+            target_path = resolve_coding_target_path(call.get("path") or "")
+            if target_path is None or not target_path.exists() or not target_path.is_dir():
+                observations.append(f"list_files: directory not found: {call.get('path') or '[missing]'}")
+                continue
+            files = sorted(path for path in target_path.rglob("*") if path.is_file())
+            lines = [format_repo_relative_or_absolute(path) for path in files[:120]]
+            if len(files) > len(lines):
+                lines.append(f"[truncated: {len(files) - len(lines)} more file(s)]")
+            observations.append(
+                "list_files: "
+                + format_repo_relative_or_absolute(target_path)
+                + "\n"
+                + ("\n".join(lines) if lines else "[empty]")
+            )
+            continue
+        if tool == "search_repo":
+            query = (call.get("query") or call.get("path") or "").strip()
+            if not query:
+                observations.append("search_repo: query is required.")
+                continue
+            root_path = resolve_coding_target_path(call.get("path") or "") or REPO_ROOT
+            if not root_path.exists():
+                observations.append(f"search_repo: root not found: {call.get('path') or '[repository]'}")
+                continue
+            matches: list[str] = []
+            lower_query = query.lower()
+            skip_parts = {".git", "node_modules", "__pycache__", ".venv"}
+            for path in root_path.rglob("*") if root_path.is_dir() else [root_path]:
+                if len(matches) >= 40:
+                    break
+                if any(part in skip_parts for part in path.parts):
+                    continue
+                if not path.is_file():
+                    continue
+                relative = format_repo_relative_or_absolute(path)
+                if lower_query in path.name.lower() or lower_query in relative.lower():
+                    matches.append(f"{relative}: filename")
+                    continue
+                try:
+                    content = path.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                for line_number, line in enumerate(content.splitlines(), start=1):
+                    if lower_query in line.lower():
+                        matches.append(f"{relative}:{line_number}: {line.strip()[:240]}")
+                        break
+            observations.append(
+                f"search_repo: {query}\n"
+                + ("\n".join(matches) if matches else "[no matches]")
+            )
+            continue
+        if tool in {"sync_graph_node", "publish_graph_node", "run_build_or_sync"}:
+            if config is None:
+                message = f"Ignored {tool} because runtime config is unavailable."
+                print(f"WARNING: {message}")
+                observations.append(f"{tool}: {message}")
+                continue
+            target_path = resolve_coding_target_path(call.get("path") or "")
+            if target_path is None and synthesis_path is not None:
+                target_path = synthesis_path.resolve()
+
+            page_path: Path | None = None
+            if target_path is not None and target_path.exists():
+                source_content = read_file(target_path) or synthesis_content
+                semantic_problems = semantic_publish_problems(config, target_path, source_content)
+                if semantic_problems:
+                    message = "Bee_Agent publish blocked by semantic validation: " + "; ".join(semantic_problems)
+                    print(f"WARNING: {message}")
+                    observations.append(f"{tool}: {message}")
+                elif tool == "sync_graph_node":
+                    is_synthesis = is_relative_to(target_path, config.synthesis_dir)
+                    is_llm_wiki_page = is_relative_to(target_path, config.llm_wiki_project_root / "wiki")
+                    if is_llm_wiki_page:
+                        slug = publish_llm_wiki_page_set(config, target_path, source_content)
+                    elif is_synthesis:
+                        clean_content = normalize_synthesis_frontmatter(remove_interview_evidence_section(source_content))
+                        if clean_content != source_content and write_output:
+                            save_text(target_path, clean_content)
+                        slug = sync_synthesis_file_to_db(config, target_path, clean_content)
+                    else:
+                        slug = None
+                    if slug:
+                        page_path = config.website_dir / "knowledge" / slug / "index.html"
+                        expected_page_path = page_path
+                        observations.append(
+                            "sync_graph_node: synced "
+                            + format_repo_relative_or_absolute(target_path)
+                            + " to knowledge_items; agent should author the complete page at "
+                            + format_repo_relative_or_absolute(page_path)
+                            + "; the server updates only the marked Library and TOC rails"
+                        )
+                    else:
+                        observations.append(
+                            "sync_graph_node: could not sync "
+                            + format_repo_relative_or_absolute(target_path)
+                        )
+                else:
+                    page_path = fallback_publish_synthesis_to_website(
+                        config,
+                        target_path,
+                        source_content,
+                        write_output,
+                    )
+            elif tool == "run_build_or_sync" and write_output and build_knowledge_pages(config):
+                message = "Bee_Agent ran website build without source sync."
+                print(f"-> {message}")
+                observations.append(f"{tool}: {message}")
+
+            if page_path is not None:
+                if tool == "sync_graph_node":
+                    message = (
+                        "Bee_Agent synced knowledge item; expected complete Bee-authored page at "
+                        + format_repo_relative_or_absolute(page_path)
+                    )
+                    print(f"-> {message}")
+                    observations.append(f"{tool}: {message}")
+                else:
+                    message = f"Bee_Agent published page: {format_repo_relative_or_absolute(page_path)}"
+                    print(f"-> {message}")
+                    observations.append(f"{tool}: {message}")
+                    written_paths.append(page_path)
+            elif tool in {"sync_graph_node", "publish_graph_node"}:
+                message = f"Bee_Agent could not publish graph node: {call.get('path') or '[current source]'}"
+                print(f"WARNING: {message}")
+                observations.append(f"{tool}: {message}")
+            continue
+        if tool == "verify_page":
+            if config is None:
+                message = "Ignored verify_page because runtime config is unavailable."
+                print(f"WARNING: {message}")
+                observations.append(f"verify_page: {message}")
+                continue
+            target_path = resolve_coding_target_path(call.get("path") or "")
+            slug = call.get("slug") or ""
+            if expected_page_path is not None:
+                target_path = expected_page_path
+            elif target_path is None and slug:
+                target_path = config.website_dir / "knowledge" / slug / "index.html"
+            if target_path is not None:
+                observations.append(f"verify_page: queued {format_repo_relative_or_absolute(target_path)} for verification.")
+                written_paths.append(target_path)
+            else:
+                message = "Bee_Agent verify_page had no usable path or slug."
+                print(f"WARNING: {message}")
+                observations.append(f"verify_page: {message}")
+            continue
         if tool != "write_file":
-            print(f"WARNING: Ignored unknown Coding Agent tool: {tool}")
+            message = f"Ignored unknown Coding Agent tool: {tool}"
+            print(f"WARNING: {message}")
+            observations.append(message)
             continue
 
         target_path = resolve_coding_target_path(call["path"])
         if target_path is None:
-            print(f"WARNING: Refused write_file outside repo: {call['path']}")
+            message = f"Refused write_file outside repo: {call['path']}"
+            print(f"WARNING: {message}")
+            observations.append(f"write_file: {message}")
             continue
+
+        requested_target_path = target_path
+        obsolete_content_root = config.website_dir / "knowledge-content" if config is not None else None
+        if obsolete_content_root is not None and is_relative_to(target_path, obsolete_content_root):
+            message = "Refused obsolete knowledge-content path; Bee must write knowledge/<slug>/index.html"
+            print(f"WARNING: {message}")
+            observations.append(f"write_file: {message}")
+            continue
+
+        knowledge_root = config.website_dir / "knowledge" if config is not None else None
+        if (
+            expected_page_path is not None
+            and target_path.name == "index.html"
+            and target_path != expected_page_path
+        ):
+            target_path = expected_page_path
+            observations.append(
+                "write_file: redirected knowledge page from "
+                + format_repo_relative_or_absolute(requested_target_path)
+                + " to synced knowledge slug "
+                + format_repo_relative_or_absolute(target_path)
+            )
+
+        is_knowledge_page = (
+            knowledge_root is not None
+            and is_relative_to(target_path, knowledge_root)
+            and target_path.name == "index.html"
+        )
+        if is_knowledge_page:
+            relative_page = target_path.relative_to(knowledge_root)
+            style_blocks = re.findall(
+                r"<style[^>]*>(.*?)</style>",
+                call["content"],
+                re.IGNORECASE | re.DOTALL,
+            )
+            forbidden_shell_css = re.compile(
+                r"\.(?:wiki__left|wiki__right|sidenav(?:__[-\w]+)?|toc(?:__[-\w]+)?)\b",
+                re.IGNORECASE,
+            )
+            required_markers = (
+                "<!-- HIVE:BEE_PAGE -->",
+                "<!-- HIVE:LIBRARY:START -->",
+                "<!-- HIVE:LIBRARY:END -->",
+                "<!-- HIVE:TOC:START -->",
+                "<!-- HIVE:TOC:END -->",
+            )
+            if len(relative_page.parts) != 2 or relative_page.name != "index.html":
+                message = "Refused knowledge page outside knowledge/<slug>/index.html"
+                print(f"WARNING: {message}")
+                observations.append(f"write_file: {message}")
+                continue
+            if any(call["content"].count(marker) != 1 for marker in required_markers):
+                message = "Refused Bee page without exactly one Bee marker and one managed Library/TOC region"
+                print(f"WARNING: {message}")
+                observations.append(f"write_file: {message}")
+                continue
+            def tag_depth_before_marker(tag_name: str, marker: str) -> int:
+                marker_index = call["content"].find(marker)
+                if marker_index < 0:
+                    return -1
+                tokens = re.findall(
+                    rf"</?{re.escape(tag_name)}\b[^>]*>",
+                    call["content"][:marker_index],
+                    re.IGNORECASE,
+                )
+                return sum(-1 if token.lstrip().startswith("</") else 1 for token in tokens)
+
+            rail_markers = required_markers[1:]
+            if any(tag_depth_before_marker("aside", marker) != 0 for marker in rail_markers):
+                message = "Refused Bee page because Library/TOC markers are nested inside an aside"
+                print(f"WARNING: {message}")
+                observations.append(f"write_file: {message}")
+                continue
+            main_match = re.search(r"<main\b[^>]*>(.*?)</main>", call["content"], re.IGNORECASE | re.DOTALL)
+            main_html = main_match.group(1) if main_match else ""
+            headings = re.findall(r"<h[23]\b([^>]*)>", main_html, re.IGNORECASE)
+            if not main_match or any(not re.search(r"\bid=[\"'][^\"']+[\"']", attrs, re.IGNORECASE) for attrs in headings):
+                message = "Refused Bee page because main content is missing or h2/h3 headings lack stable IDs"
+                print(f"WARNING: {message}")
+                observations.append(f"write_file: {message}")
+                continue
+            if any(forbidden_shell_css.search(style) for style in style_blocks):
+                message = "Refused Bee CSS targeting server-owned Library or TOC rails"
+                print(f"WARNING: {message}")
+                observations.append(f"write_file: {message}")
+                continue
 
         if write_output:
             save_text(target_path, call["content"])
             print(f"-> Coding Agent wrote: {target_path}")
+            observations.append(f"write_file: wrote {format_repo_relative_or_absolute(target_path)}")
+            if is_knowledge_page:
+                if build_knowledge_pages(config):
+                    slug = target_path.parent.name
+                    page_path = config.website_dir / "knowledge" / slug / "index.html"
+                    written_paths.append(page_path)
+                    observations.append(
+                        "write_file: server rebuilt knowledge shell and library navigation for "
+                        + format_repo_relative_or_absolute(page_path)
+                    )
+                else:
+                    observations.append("write_file: knowledge page rebuild failed")
         written_paths.append(target_path)
-    return written_paths
+    return written_paths, observations
 
 
 def format_repo_relative_or_absolute(path: Path) -> str:
@@ -1775,11 +2201,249 @@ def verify_coding_agent_outputs(paths: list[Path]) -> list[str]:
             content = read_file(path)
             if content is not None:
                 checks.append(f"PASS readable: {format_repo_relative_or_absolute(path)} ({len(content)} chars)")
+                if path.name == "index.html" and "apps/website/knowledge" in path.as_posix().replace("\\", "/"):
+                    checks.extend(verify_generated_page_semantics(path, content))
             else:
                 checks.append(f"FAIL unreadable: {format_repo_relative_or_absolute(path)}")
         else:
             checks.append(f"FAIL missing: {format_repo_relative_or_absolute(path)}")
     return checks
+
+
+def verify_generated_page_semantics(path: Path, content: str) -> list[str]:
+    checks: list[str] = []
+    relative = format_repo_relative_or_absolute(path)
+    checks.extend(verify_page_css_coverage(path, content))
+    checks.extend(verify_page_shell_contract(path, content))
+    checks.extend(verify_page_quality_contract(path, content))
+    checks.extend(verify_managed_rail_contract(path, content))
+    mojibake_markers = ["Ã", "Â", "â€", "â€”", "â€œ", "â€\x9d", "âŒ"]
+    if any(marker in content for marker in mojibake_markers):
+        checks.append(f"FAIL mojibake encoding artifacts: {relative}")
+    else:
+        checks.append(f"PASS no mojibake artifacts: {relative}")
+    if re.search(r'https?://(?:fonts\.googleapis|fonts\.gstatic|cdn\.|unpkg\.|jsdelivr\.)', content, re.IGNORECASE):
+        checks.append(f"FAIL external visual dependency: {relative}")
+    else:
+        checks.append(f"PASS no external visual dependency: {relative}")
+    if re.search(r'href=["\'][^"\']*workspace/', content, re.IGNORECASE):
+        checks.append(f"FAIL browser link points into workspace filesystem: {relative}")
+    else:
+        checks.append(f"PASS no workspace filesystem links: {relative}")
+    if 'href="/styles.css"' in content:
+        checks.append(f"PASS shell stylesheet path: {relative}")
+    else:
+        checks.append(f"FAIL shell stylesheet path must be /styles.css: {relative}")
+    if 'src="/theme.js"' in content:
+        checks.append(f"PASS shell theme script path: {relative}")
+    else:
+        checks.append(f"FAIL shell theme script missing or not absolute: {relative}")
+    if 'class="brand"' in content and 'class="wiki' in content and 'class="wiki__main"' in content:
+        checks.append(f"PASS shell layout classes: {relative}")
+    else:
+        checks.append(f"FAIL shell layout must use existing brand/wiki/wiki__main classes: {relative}")
+    if "knowledge-page__" in content or "topbar__" in content:
+        checks.append(f"FAIL invented shell classes without stylesheet support: {relative}")
+
+    title_match = re.search(r"<h1[^>]*>(.*?)</h1>", content, re.IGNORECASE | re.DOTALL)
+    title = re.sub(r"<[^>]+>", "", title_match.group(1)).strip() if title_match else ""
+    if title and slugify(title) != "untitled":
+        checks.append(f"PASS semantic title: {relative}")
+    else:
+        checks.append(f"FAIL semantic title missing: {relative}")
+
+    article_match = re.search(r'<article class="prose">\s*(.*?)\s*</article>', content, re.IGNORECASE | re.DOTALL)
+    article_text = re.sub(r"<[^>]+>", " ", article_match.group(1)).strip() if article_match else ""
+    if len(re.sub(r"\s+", " ", article_text)) >= 120:
+        checks.append(f"PASS semantic body: {relative}")
+    else:
+        checks.append(f"FAIL semantic body too short: {relative}")
+
+    if "Source</strong>" in content or "source_path" in content or "wiki__meta" in content:
+        checks.append(f"PASS semantic source metadata: {relative}")
+    else:
+        checks.append(f"FAIL semantic source metadata missing: {relative}")
+    return checks
+
+
+def verify_managed_rail_contract(path: Path, content: str) -> list[str]:
+    relative = format_repo_relative_or_absolute(path)
+    if "<!-- HIVE:BEE_PAGE -->" not in content:
+        return []
+    markers = (
+        "<!-- HIVE:LIBRARY:START -->",
+        "<!-- HIVE:LIBRARY:END -->",
+        "<!-- HIVE:TOC:START -->",
+        "<!-- HIVE:TOC:END -->",
+    )
+    if any(content.count(marker) != 1 for marker in markers):
+        return [f"FAIL managed rail markers must appear exactly once: {relative}"]
+    for marker in markers:
+        prefix = content[:content.index(marker)]
+        tokens = re.findall(r"</?aside\b[^>]*>", prefix, re.IGNORECASE)
+        depth = sum(-1 if token.lstrip().startswith("</") else 1 for token in tokens)
+        if depth != 0:
+            return [f"FAIL managed rail marker nested inside aside: {relative}"]
+    return [f"PASS managed rail markers are top-level layout children: {relative}"]
+
+
+def verify_page_shell_contract(path: Path, content: str) -> list[str]:
+    relative = format_repo_relative_or_absolute(path)
+    required_fragments = {
+        "doctype": "<!doctype html",
+        "viewport": 'name="viewport"',
+        "reading progress": 'class="reading-progress"',
+        "topbar": 'class="topbar"',
+        "brand": 'class="brand"',
+        "nav": 'class="nav"',
+        "actions": 'class="actions"',
+        "theme toggle": 'class="theme-toggle"',
+        "wiki shell": 'class="wiki"',
+        "left rail": 'class="wiki__left"',
+        "main content": 'class="wiki__main"',
+        "right rail": 'class="wiki__right"',
+        "summary block": 'class="exec-summary"',
+        "prose": 'class="prose"',
+        "toc": 'class="toc"',
+        "fab": 'class="fab"',
+        "stylesheet": 'href="/styles.css"',
+        "theme script": 'src="/theme.js"',
+    }
+    missing = [name for name, fragment in required_fragments.items() if fragment.lower() not in content.lower()]
+    if missing:
+        return [f"FAIL page shell missing required parts for {relative}: {', '.join(missing)}"]
+    return [f"PASS page shell contract: {relative}"]
+
+
+def verify_page_quality_contract(path: Path, content: str) -> list[str]:
+    relative = format_repo_relative_or_absolute(path)
+    checks: list[str] = []
+    lower = content.lower()
+    has_highlight = any(
+        marker in lower
+        for marker in (
+            "exec-summary",
+            "callout",
+            "highlight",
+            "key takeaway",
+            "main takeaway",
+            "risk",
+            "warning",
+        )
+    )
+    checks.append(
+        f"PASS page highlight block: {relative}"
+        if has_highlight
+        else f"FAIL page needs a highlight/callout block: {relative}"
+    )
+
+    toc_match = re.search(r'class=["\'][^"\']*\btoc\b[^"\']*["\'](.*?)</(?:aside|div|nav)>', content, re.IGNORECASE | re.DOTALL)
+    toc_links = re.findall(r'href=["\']#[^"\']+["\']', toc_match.group(1) if toc_match else "", re.IGNORECASE)
+    checks.append(
+        f"PASS usable toc links: {relative}"
+        if len(toc_links) >= 2
+        else f"FAIL toc needs at least two section links: {relative}"
+    )
+
+    plain_text = re.sub(r"<[^>]+>", " ", content).lower()
+    table_signals = [
+        "stage",
+        "state",
+        "parameter",
+        "category",
+        "type",
+        "pros",
+        "cons",
+        "tradeoff",
+        "comparison",
+        "matrix",
+        "dimension",
+        "trigger",
+        "condition",
+    ]
+    needs_table = sum(1 for signal in table_signals if signal in plain_text) >= 2
+    has_table = "<table" in lower and "</table>" in lower
+    if needs_table and not has_table:
+        checks.append(f"FAIL page needs a table for structured comparative content: {relative}")
+    elif has_table:
+        checks.append(f"PASS table used for structured content: {relative}")
+    else:
+        checks.append(f"PASS table not required by content signals: {relative}")
+
+    if 'class="hero' in lower or "hero-" in lower:
+        checks.append(f"FAIL knowledge page uses marketing hero layout: {relative}")
+    else:
+        checks.append(f"PASS no marketing hero layout: {relative}")
+    return checks
+
+
+def verify_page_css_coverage(path: Path, content: str) -> list[str]:
+    relative = format_repo_relative_or_absolute(path)
+    css_sources: list[str] = []
+    website_css = REPO_ROOT / "apps" / "website" / "styles.css"
+    css_sources.append(read_file(website_css) or "")
+    css_sources.extend(
+        match.group(1)
+        for match in re.finditer(r"<style[^>]*>(.*?)</style>", content, re.IGNORECASE | re.DOTALL)
+    )
+    css_text = "\n".join(css_sources)
+
+    class_names: set[str] = set()
+    for match in re.finditer(r'\bclass=(["\'])(.*?)\1', content, re.IGNORECASE | re.DOTALL):
+        for class_name in re.split(r"\s+", match.group(2).strip()):
+            if class_name:
+                class_names.add(class_name)
+
+    missing = []
+    for class_name in sorted(class_names):
+        selector = re.compile(rf"(?<![A-Za-z0-9_-])\.{re.escape(class_name)}(?![A-Za-z0-9_-])")
+        if not selector.search(css_text):
+            missing.append(class_name)
+
+    if missing:
+        preview = ", ".join(missing[:16])
+        suffix = f" (+{len(missing) - 16} more)" if len(missing) > 16 else ""
+        return [f"FAIL css coverage missing selectors for {relative}: {preview}{suffix}"]
+    return [f"PASS css coverage: {relative}"]
+
+
+def semantic_publish_problems(config: RunnerConfig, source_path: Path, source_content: str) -> list[str]:
+    problems: list[str] = []
+    data, body = parse_synthesis_frontmatter(source_content)
+    normalized_body = derive_wiki_page_body(body)
+    title = derive_wiki_page_title(
+        str(data.get("title") or data.get("name") or ""),
+        body,
+        source_path.stem,
+    )
+    if not title.strip() or slugify(title) == "untitled":
+        problems.append("missing semantic title")
+    if len(normalized_body.strip()) < 120:
+        problems.append("body is too short for a useful knowledge page")
+    if not first_summary(normalized_body):
+        problems.append("missing derivable summary")
+
+    tags = data.get("tags")
+    if "tags" in data and not isinstance(tags, list):
+        problems.append("tags frontmatter must be an array")
+
+    wiki_root = config.llm_wiki_project_root / "wiki"
+    if is_relative_to(source_path, wiki_root):
+        for field in ("related",):
+            references = data.get(field)
+            if references is None:
+                continue
+            if not isinstance(references, list):
+                problems.append(f"{field} frontmatter must be an array")
+                continue
+            for reference in references:
+                if find_llm_wiki_page_by_reference(config, str(reference)) is None:
+                    problems.append(f"stale {field} reference: {reference}")
+
+        for reference in extract_wiki_links(normalized_body):
+            if find_llm_wiki_page_by_reference(config, reference) is None:
+                problems.append(f"unresolved wikilink: {reference}")
+    return problems
 
 
 def render_coding_agent_report(
@@ -1802,7 +2466,7 @@ def render_coding_agent_report(
         f"## Input\n\n"
         f"- Synthesis: {format_repo_relative_or_absolute(synthesis_path)}\n"
         f"- Used fallback publish path: {'yes' if used_fallback else 'no'}\n"
-        f"- Auto-published page: {publish_line}\n\n"
+        f"- Bee-published page: {publish_line}\n\n"
         f"## Changed Files\n\n"
         f"{changed_lines}\n\n"
         f"## Verification\n\n"
@@ -1846,7 +2510,7 @@ def delete_coding_agent_state(state_path: Path) -> None:
 
 
 def parse_coding_agent_status(agent_output: str) -> str | None:
-    match = re.search(r"(?mi)^\s*STATUS:\s*(COMPLETE|CONTINUE)\s*$", agent_output)
+    match = re.search(r"(?mi)^\s*\**\s*STATUS:\s*(COMPLETE|CONTINUE)\s*\**\s*$", agent_output)
     if match:
         return match.group(1).upper()
     return None
@@ -1861,7 +2525,12 @@ def summarize_coding_turn(
     auto_published_page: Path | None,
 ) -> str:
     tool_lines = "\n".join(
-        f"- write_file {call['path']} ({len(call['content'])} chars)" for call in tool_calls
+        (
+            f"- write_file {call['path']} ({len(call.get('content', ''))} chars)"
+            if call["tool"] == "write_file"
+            else f"- {call['tool']} {call.get('path', '')}".rstrip()
+        )
+        for call in tool_calls
     ) or "- [No tool calls]"
     write_lines = "\n".join(f"- {format_repo_relative_or_absolute(path)}" for path in written_paths) or "- [No files written]"
     verification_lines = "\n".join(f"- {check}" for check in verification_checks) or "- [No verification checks]"
@@ -1870,7 +2539,7 @@ def summarize_coding_turn(
         f"## Turn {turn} Observation\n"
         f"Tool calls:\n{tool_lines}\n"
         f"Applied writes:\n{write_lines}\n"
-        f"Auto-published page: {publish_line}\n"
+        f"Bee-published page: {publish_line}\n"
         f"Verification:\n{verification_lines}\n"
     )
 
@@ -2118,16 +2787,18 @@ def wait_for_llm_wiki_ingest(
 ) -> Path | None:
     deadline = time.monotonic() + timeout_seconds
     expected_page = expected_llm_wiki_source_page(config, synthesis_path)
+    staged_source = hive_stage_target_path(config, synthesis_path)
     while time.monotonic() < deadline:
-        if expected_page.exists() and expected_page.is_file():
+        if llm_wiki_generation_confirmed(staged_source, expected_page):
             return expected_page
         confirmed_page = find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
-        if confirmed_page is not None:
+        if confirmed_page is not None and llm_wiki_generation_confirmed(staged_source, confirmed_page):
             return confirmed_page
         time.sleep(poll_interval)
-    if expected_page.exists() and expected_page.is_file():
+    if llm_wiki_generation_confirmed(staged_source, expected_page):
         return expected_page
-    return find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
+    confirmed_page = find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
+    return confirmed_page if confirmed_page and llm_wiki_generation_confirmed(staged_source, confirmed_page) else None
 
 
 def load_llm_wiki_page(absolute_path: Path) -> dict[str, object]:
@@ -2211,8 +2882,160 @@ def find_llm_wiki_page_by_reference(config: RunnerConfig, reference: str) -> Pat
     return None
 
 
+def parse_coding_agent_progress(agent_output: str, valid_ids: set[str]) -> dict[str, str]:
+    progress: dict[str, str] = {}
+    for match in re.finditer(r"(?mi)^\s*(?:[-*]\s*)?\**\s*(\d+)\s*:\s*(COMPLETE)?\s*\**\s*$", agent_output):
+        node_id = match.group(1)
+        if node_id in valid_ids:
+            progress[node_id] = "COMPLETE" if match.group(2) else ""
+    return progress
+
+
+def get_source_graph(
+    config: RunnerConfig,
+    synthesis_path: Path,
+    synthesis_content: str,
+) -> list[dict[str, object]]:
+    """Return the source-first related/wikilink graph in stable breadth-first order."""
+    resolved_synthesis = synthesis_path.resolve()
+    primary_path = next(
+        (
+            resolved_synthesis
+            for root in llm_wiki_markdown_roots(config)
+            if is_relative_to(resolved_synthesis, root)
+        ),
+        None,
+    )
+    if primary_path is None:
+        primary_path = find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
+    if primary_path is None:
+        primary_path = synthesis_path if synthesis_path.exists() else None
+    if primary_path is None:
+        return []
+
+    reference_index: dict[str, Path] = {}
+    wiki_root = config.llm_wiki_project_root / "wiki"
+    for root in llm_wiki_markdown_roots(config):
+        if not root.exists():
+            continue
+        for path in root.rglob("*.md"):
+            resolved = path.resolve()
+            keys = {slugify(path.stem), slugify(path.name)}
+            try:
+                relative = resolved.relative_to(wiki_root.resolve())
+            except ValueError:
+                relative = None
+            if relative is not None:
+                keys.add(slugify(str(relative.with_suffix(""))))
+            content = read_file(resolved)
+            if content:
+                data, body = parse_synthesis_frontmatter(content)
+                title = derive_wiki_page_title(str(data.get("title") or data.get("name") or ""), body, path.stem)
+                keys.add(slugify(title))
+            for key in keys:
+                if key:
+                    reference_index.setdefault(key, resolved)
+
+    def resolve_reference(reference: str) -> Path | None:
+        direct = resolve_llm_wiki_direct_reference(config, reference)
+        if direct is not None:
+            return direct.resolve()
+        for candidate in llm_wiki_reference_candidates(reference):
+            match = reference_index.get(slugify(candidate))
+            if match is not None:
+                return match
+        return None
+
+    queue: deque[Path] = deque([primary_path.resolve()])
+    visited: set[Path] = set()
+    ordered_paths: list[Path] = []
+    edges: dict[Path, dict[str, list[Path]]] = {}
+
+    while queue:
+        current_path = queue.popleft().resolve()
+        if current_path in visited:
+            continue
+        visited.add(current_path)
+        ordered_paths.append(current_path)
+        edges[current_path] = {"related": [], "linked": []}
+
+        try:
+            page = load_llm_wiki_page(current_path)
+        except (FileNotFoundError, ValueError):
+            continue
+
+        for relation, references in (
+            ("related", page.get("related", [])),
+            ("linked", page.get("links", [])),
+        ):
+            if not isinstance(references, list):
+                continue
+            for reference in references:
+                related_path = resolve_reference(str(reference))
+                if related_path is None:
+                    continue
+                resolved = related_path.resolve()
+                if resolved not in edges[current_path][relation]:
+                    edges[current_path][relation].append(resolved)
+                if resolved not in visited:
+                    queue.append(resolved)
+
+    ids = {path: str(index) for index, path in enumerate(ordered_paths, start=1)}
+    graph: list[dict[str, object]] = []
+    for path in ordered_paths:
+        try:
+            page = load_llm_wiki_page(path)
+            slug = str(page.get("slug") or slugify(path.stem))
+        except (FileNotFoundError, ValueError):
+            slug = slugify(path.stem)
+        graph.append(
+            {
+                "id": ids[path],
+                "path": format_repo_relative_or_absolute(path),
+                "slug": slug,
+                "related_ids": [ids[item] for item in edges[path]["related"] if item in ids],
+                "linked_ids": [ids[item] for item in edges[path]["linked"] if item in ids],
+            }
+        )
+    return graph
+
+
+def refresh_source_graph_progress(
+    config: RunnerConfig,
+    graph: list[dict[str, object]],
+    progress: dict[str, str] | None = None,
+) -> dict[str, str]:
+    refreshed = dict(progress or {})
+    for node in graph:
+        node_id = str(node["id"])
+        slug = str(node.get("slug") or "").strip()
+        generated_page = config.website_dir / "knowledge" / slug / "index.html"
+        if slug and generated_page.exists():
+            refreshed[node_id] = "COMPLETE"
+        else:
+            refreshed.setdefault(node_id, "")
+    return refreshed
+
+
+def merge_source_graph_progress(
+    progress: dict[str, str],
+    reported: dict[str, str],
+    current_node_id: str | None,
+) -> dict[str, str]:
+    merged = dict(progress)
+    if current_node_id and reported.get(current_node_id) == "COMPLETE":
+        merged[current_node_id] = "COMPLETE"
+    return merged
+
+
 def publish_llm_wiki_page_set(config: RunnerConfig, synthesis_path: Path, synthesis_content: str) -> str | None:
-    primary_path = find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
+    resolved_input = synthesis_path.resolve()
+    wiki_root = (config.llm_wiki_project_root / "wiki").resolve()
+    primary_path = (
+        resolved_input
+        if is_relative_to(resolved_input, wiki_root) and resolved_input.exists()
+        else find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
+    )
     if primary_path is None:
         return None
 
@@ -2268,14 +3091,24 @@ def build_knowledge_pages(config: RunnerConfig) -> bool:
 
 
 def fallback_publish_synthesis_to_website(config: RunnerConfig, synthesis_path: Path, synthesis_content: str, write_output: bool) -> Path | None:
-    if not is_relative_to(synthesis_path, config.synthesis_dir):
+    is_synthesis = is_relative_to(synthesis_path, config.synthesis_dir)
+    is_llm_wiki_page = is_relative_to(synthesis_path, config.llm_wiki_project_root / "wiki")
+    if not is_synthesis and not is_llm_wiki_page:
         return None
 
-    clean_content = normalize_synthesis_frontmatter(remove_interview_evidence_section(synthesis_content))
-    if clean_content != synthesis_content and write_output:
+    clean_content = (
+        normalize_synthesis_frontmatter(remove_interview_evidence_section(synthesis_content))
+        if is_synthesis
+        else synthesis_content
+    )
+    if is_synthesis and clean_content != synthesis_content and write_output:
         save_text(synthesis_path, clean_content)
 
-    slug = publish_llm_wiki_page_set(config, synthesis_path, clean_content) or sync_synthesis_file_to_db(config, synthesis_path, clean_content)
+    slug = publish_llm_wiki_page_set(config, synthesis_path, clean_content)
+    if not slug and is_synthesis:
+        slug = sync_synthesis_file_to_db(config, synthesis_path, clean_content)
+    if not slug:
+        return None
     if write_output and not build_knowledge_pages(config):
         return None
 
@@ -2366,7 +3199,7 @@ def render_hive_ingestion_record(
         f"- llm_wiki staging path confirmed: `{'yes' if staged_confirmed else 'no'}`\n"
         "- Accepted metadata preserved: `yes`\n"
         f"- Rescan API called: `{rescan_called}`\n"
-        f"- Runtime registration confirmed: `{registration_confirmed}`\n"
+        f"- Generated page validation confirmed: `{registration_confirmed}`\n"
         "- Handoff artifact written: `yes`\n\n"
         "## Diagnostics\n\n"
         f"{diagnostic_lines}\n\n"
@@ -2441,12 +3274,32 @@ def resolve_hive_tool_path(path_value: object, allowed_roots: list[Path]) -> Pat
     return resolved
 
 
-def filesystem_ingest_confirmed(stage_target: Path, confirmed_page: Path) -> bool:
+def llm_wiki_generation_confirmed(stage_target: Path, confirmed_page: Path) -> bool:
     try:
         if not stage_target.exists() or not confirmed_page.exists():
             return False
-        return confirmed_page.stat().st_mtime >= stage_target.stat().st_mtime
-    except OSError:
+        if confirmed_page.stat().st_mtime < stage_target.stat().st_mtime:
+            return False
+        content = read_file(confirmed_page)
+        if not content:
+            return False
+        data, body = parse_synthesis_frontmatter(content)
+        normalized_body = derive_wiki_page_body(body)
+        title = derive_wiki_page_title(
+            str(data.get("title") or data.get("name") or ""),
+            body,
+            confirmed_page.stem,
+        )
+        if not title.strip() or slugify(title) == "untitled":
+            return False
+        if len(normalized_body.strip()) < 80 or not first_summary(normalized_body):
+            return False
+        expected_source_name = stage_target.name
+        sources = data.get("sources") if isinstance(data.get("sources"), list) else []
+        source_names = {Path(str(source)).name for source in sources}
+        expected_generated_path = "wiki/sources" in confirmed_page.as_posix()
+        return expected_generated_path or expected_source_name in source_names
+    except (OSError, ValueError):
         return False
 
 
@@ -2599,7 +3452,7 @@ def run_hive_agent(
             confirmed_page = find_llm_wiki_page_for_synthesis(config, synthesis_path, synthesis_content)
         except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
             confirmed_page = None
-        if confirmed_page is not None and filesystem_ingest_confirmed(stage_target, confirmed_page):
+        if confirmed_page is not None and llm_wiki_generation_confirmed(stage_target, confirmed_page):
             status = "registered"
             if mode != "API-assisted":
                 mode = "file-only"
@@ -2607,7 +3460,7 @@ def run_hive_agent(
                 rescan_called = "filesystem-confirmed"
             registration_confirmed = "yes"
             diagnostics.append(
-                f"llm_wiki page confirmed on disk: {format_repo_relative_or_absolute(confirmed_page)}"
+                f"llm_wiki generated page validated on disk: {format_repo_relative_or_absolute(confirmed_page)}"
             )
         elif confirmed_page is not None and confirmed_page.exists():
             diagnostics.append(
@@ -2651,6 +3504,7 @@ def run_hive_agent(
     print(f"HIVE_HANDOFF: {format_repo_relative_or_absolute(handoff_path)}")
     print(f"LLM_WIKI_TARGET: {format_repo_relative_or_absolute(stage_target)}")
     print(f"LLM_WIKI_MODE: {mode}")
+    print(f"LLM_WIKI_GENERATED: {'yes' if status == 'registered' else 'no'}")
     print(f"HIVE_STATUS: {status}")
     print(f"Hive_Agent staged {synthesis_path.name} into llm_wiki. State: {status}. Handoff: {format_repo_relative_or_absolute(handoff_path)}.")
     return agent_output
@@ -2927,21 +3781,14 @@ def run_coding_agent(
         synthesis_content = normalized_synthesis_content
 
     print(f"--- Running Bee_Agent on accepted synthesis: {synthesis_path} ---")
-    initial_user_message = (
-        "PR_Agent accepted this synthesis. Execute the smallest useful closed-loop "
-        "website update for the repository. First decide the minimal repository "
-        "changes, then emit coding_agent_tool write_file calls for every file that "
-        "should change, and include a concise verification summary in normal text. "
-        "Use `STATUS: CONTINUE` when you expect another observation turn. "
-        "Use `STATUS: COMPLETE` when the task is finished.\n\n"
-        f"{synthesis_content}"
-    )
-    system_prompt = build_coding_system_prompt(
-        config,
-        build_coding_tool_outputs(config, synthesis_path, synthesis_content, turn=1),
-    )
-    max_turns = 3
-    turn_observations: list[str] = []
+    system_prompt = build_coding_system_prompt(config)
+    initial_source_graph = get_source_graph(config, synthesis_path, synthesis_content)
+    max_turns = max(3, len(initial_source_graph))
+    try:
+        configured_max_turns = int(os.getenv("BEE_AGENT_MAX_TURNS", "64"))
+    except ValueError:
+        configured_max_turns = 64
+    hard_max_turns = max(max_turns, configured_max_turns)
     all_written_paths: list[Path] = []
     auto_published_page: Path | None = None
     used_fallback = False
@@ -2960,40 +3807,43 @@ def run_coding_agent(
         "turns": [],
         "verification": [],
         "diagnostics": [],
+        "tool_observations": [],
         "published_page": None,
+        "source_graph": initial_source_graph,
+        "graph_progress": refresh_source_graph_progress(config, initial_source_graph),
         "status": "running",
     }
     if write_output:
         write_coding_agent_state(state_path, state_payload)
 
-    for turn in range(1, max_turns + 1):
-        user_message = initial_user_message
-        if turn_observations:
-            user_message += "\n\n--- PREVIOUS EXECUTION OBSERVATIONS ---\n" + "\n".join(turn_observations)
-            user_message += (
-                "\nReview the observations. If more repository changes are required, emit only the next minimal "
-                "coding_agent_tool write_file calls and respond with `STATUS: CONTINUE`. If the task is done, "
-                "respond with `STATUS: COMPLETE` and no further tool calls."
-            )
-        current_source_path = next(
-            (path for path in reversed(all_written_paths) if is_relative_to(path, config.synthesis_dir)),
+    turn = 1
+    while turn <= max_turns and turn <= hard_max_turns:
+        graph_progress = state_payload.get("graph_progress")
+        if not isinstance(graph_progress, dict):
+            graph_progress = {}
+        tool_observations = state_payload.get("tool_observations")
+        if not isinstance(tool_observations, list):
+            tool_observations = []
+        user_message, source_graph, current_node_id = build_coding_agent_user_prompt(
+            config,
             synthesis_path,
+            synthesis_content,
+            progress={str(key): str(value) for key, value in graph_progress.items()},
+            tool_observations=[str(item) for item in tool_observations],
+            turn=turn,
         )
-        current_source_content = read_file(current_source_path) if current_source_path.exists() else synthesis_content
-        user_message += (
-            "\n\n--- CURRENT REPO OBSERVATION ---\n"
-            + build_coding_tool_outputs(
-                config,
-                current_source_path,
-                current_source_content or synthesis_content,
-                changed_paths=all_written_paths,
-                turn=turn,
-            )
-        )
+        current_node_path = synthesis_path
+        current_node = next((node for node in source_graph if str(node["id"]) == str(current_node_id)), None)
+        if current_node is not None:
+            resolved_current = resolve_coding_target_path(str(current_node.get("path") or ""))
+            if resolved_current is not None:
+                current_node_path = resolved_current
+        state_payload["source_graph"] = source_graph
+        max_turns = max(max_turns, len(source_graph))
 
         try:
             agent_output = client.generate(
-                model=runtime_model("deepseek-v4-pro"),
+                model=runtime_model("deepseek-v4-flash"),
                 system_prompt=system_prompt,
                 user_message=user_message,
                 temperature=0.1,
@@ -3002,17 +3852,7 @@ def run_coding_agent(
             message = f"Bee_Agent generation timed out on turn {turn}: {exc}"
             print(f"WARNING: {message}")
             all_diagnostics.append(message)
-            auto_published_page = fallback_publish_synthesis_to_website(config, synthesis_path, synthesis_content, write_output)
-            used_fallback = True
-            if auto_published_page:
-                turn_written_paths = [synthesis_path, auto_published_page]
-                commands_run = state_payload.setdefault("commands_run", [])
-                if isinstance(commands_run, list):
-                    commands_run.extend(["sync_synthesis", "build-pages"])
-                print(f"-> Bee_Agent fallback built website page after timeout: {auto_published_page}")
-            else:
-                turn_written_paths = []
-                print("WARNING: Bee_Agent fallback could not build a website page after timeout.")
+            turn_written_paths = []
             tool_calls = []
             tool_diagnostics = [message]
             status = "STOP"
@@ -3020,68 +3860,56 @@ def run_coding_agent(
             tool_calls, tool_diagnostics = extract_coding_agent_tool_calls(agent_output)
             all_diagnostics.extend(tool_diagnostics)
             status = parse_coding_agent_status(agent_output)
+            reported_progress = parse_coding_agent_progress(
+                agent_output,
+                {str(node["id"]) for node in source_graph},
+            )
+            graph_progress = merge_source_graph_progress(graph_progress, reported_progress, current_node_id)
             turn_written_paths = []
 
         if not tool_calls and turn == 1:
-            if not used_fallback:
-                auto_published_page = fallback_publish_synthesis_to_website(config, synthesis_path, synthesis_content, write_output)
-                used_fallback = True
-                if auto_published_page:
-                    commands_run = state_payload.setdefault("commands_run", [])
-                    if isinstance(commands_run, list):
-                        commands_run.extend(["sync_synthesis", "build-pages"])
-                if auto_published_page:
-                    turn_written_paths = [synthesis_path, auto_published_page]
-                    print(f"-> Bee_Agent fallback built website page: {auto_published_page}")
-                else:
-                    print("WARNING: Bee_Agent returned no coding_agent_tool calls; no files changed.")
+            print("WARNING: Bee_Agent returned no coding_agent_tool calls; no publish/build action was taken.")
         elif tool_calls:
-            turn_written_paths = execute_coding_agent_tool_calls(tool_calls, write_output=write_output)
-            if turn_written_paths and write_output:
-                print(f"-> Bee_Agent turn {turn} wrote files: {len(turn_written_paths)}")
-            elif turn_written_paths:
-                print(f"-> Bee_Agent turn {turn} validated file writes: {len(turn_written_paths)}")
-            else:
-                print(f"WARNING: Bee_Agent turn {turn} had tool calls but no safe files were written.")
-
-            should_attempt_publish = (
-                any(is_relative_to(path, config.synthesis_dir) and is_relative_to(path, REPO_ROOT) for path in turn_written_paths)
-                or (is_relative_to(synthesis_path, config.synthesis_dir) and is_relative_to(synthesis_path, REPO_ROOT))
+            turn_written_paths, new_observations = execute_coding_agent_tool_calls(
+                tool_calls,
+                write_output=write_output,
+                config=config,
+                synthesis_path=current_node_path,
+                synthesis_content=synthesis_content,
             )
-            wrote_generated_page = any(is_relative_to(path, config.website_dir / "knowledge") for path in turn_written_paths)
-            if should_attempt_publish and not wrote_generated_page:
+            tool_observations = [*tool_observations, *new_observations][-24:]
+            state_payload["tool_observations"] = tool_observations
+            if turn_written_paths and write_output:
+                print(f"-> Bee_Agent turn {turn} produced paths: {len(turn_written_paths)}")
+            elif turn_written_paths:
+                print(f"-> Bee_Agent turn {turn} validated paths: {len(turn_written_paths)}")
+            else:
+                print(f"WARNING: Bee_Agent turn {turn} had tool calls but produced no paths.")
+            publish_tools = {"sync_graph_node", "publish_graph_node", "run_build_or_sync"}
+            if any(call["tool"] in publish_tools for call in tool_calls):
                 commands_run = state_payload.setdefault("commands_run", [])
                 if isinstance(commands_run, list):
-                    commands_run.extend(["sync_synthesis", "build-pages"])
-                source_path = next((path for path in turn_written_paths if is_relative_to(path, config.synthesis_dir)), synthesis_path)
-                source_content = read_file(source_path) if source_path.exists() else synthesis_content
-                if source_content:
-                    auto_published_page = fallback_publish_synthesis_to_website(config, source_path, source_content, write_output)
-                    if auto_published_page:
-                        print(f"-> Bee_Agent auto-published website page: {auto_published_page}")
-                        if auto_published_page not in turn_written_paths:
-                            turn_written_paths.append(auto_published_page)
+                    commands_run.extend(
+                        call["tool"] for call in tool_calls if call["tool"] in publish_tools
+                    )
+            published_candidate = find_published_knowledge_page(config, turn_written_paths)
+            if published_candidate:
+                auto_published_page = published_candidate
 
         for path in turn_written_paths:
             if path not in all_written_paths:
                 all_written_paths.append(path)
 
         turn_verification_checks = verify_coding_agent_outputs(turn_written_paths)
-        turn_observations.append(
-            summarize_coding_turn(
-                turn,
-                tool_calls=tool_calls,
-                written_paths=turn_written_paths,
-                verification_checks=turn_verification_checks,
-                auto_published_page=auto_published_page,
-            )
-        )
+        graph_progress = refresh_source_graph_progress(config, source_graph, graph_progress)
+        state_payload["graph_progress"] = graph_progress
         state_turn = {
             "turn": turn,
             "tool_calls": [call["path"] for call in tool_calls],
             "files_written": [format_repo_relative_or_absolute(path) for path in turn_written_paths],
             "verification": turn_verification_checks,
             "diagnostics": tool_diagnostics,
+            "observations": [str(item) for item in (state_payload.get("tool_observations") or [])][-6:],
             "status": status or "STOP",
         }
         turns = state_payload.setdefault("turns", [])
@@ -3097,16 +3925,31 @@ def run_coding_agent(
             if auto_published_page
             else None
         )
-        state_payload["status"] = "running" if status == "CONTINUE" else "verifying"
+        observation_tools = {"get_source_graph", "read_file", "list_files", "search_repo"}
+        requested_observation = any(call["tool"] in observation_tools for call in tool_calls)
+        should_continue = status == "CONTINUE" or requested_observation or (bool(tool_calls) and status != "COMPLETE")
+        state_payload["status"] = "running" if should_continue else "verifying"
         if write_output:
             write_coding_agent_state(state_path, state_payload)
 
-        if turn == max_turns:
-            break
-        if status == "CONTINUE":
-            continue
+        graph_complete = bool(source_graph) and all(
+            graph_progress.get(str(node["id"])) == "COMPLETE" for node in source_graph
+        )
         if status == "COMPLETE":
+            if not graph_complete:
+                message = "Bee_Agent returned STATUS: COMPLETE before every graph node was marked COMPLETE."
+                all_diagnostics.append(message)
+                print(f"WARNING: {message}")
             break
+        if should_continue:
+            if turn >= hard_max_turns:
+                message = f"Bee_Agent requested CONTINUE at hard turn limit {hard_max_turns}"
+                all_diagnostics.append(message)
+                print(f"WARNING: {message}")
+                break
+            max_turns = max(max_turns, turn + 1)
+            turn += 1
+            continue
         break
 
     published_page = auto_published_page or find_published_knowledge_page(config, all_written_paths)

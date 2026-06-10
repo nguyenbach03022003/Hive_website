@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readFile, writeFile, mkdir, access, readdir } from "node:fs/promises";
+import { readFile, writeFile, mkdir, access, readdir, stat } from "node:fs/promises";
 import { resolve, relative, dirname, basename } from "node:path";
 import Busboy from "busboy";
 import mammoth from "mammoth";
@@ -40,7 +40,14 @@ const STARTUP_PROBE_TIMEOUT_MS = Math.max(1_000, Number(process.env.STARTUP_PROB
 const PORT = Number(process.env.PORT || 8014);
 const SESSION_COOKIE = "hive_web_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const backgroundPublishRuns = new Map();
+const LLM_WIKI_PUBLISH_TIMEOUT_MS = Math.max(60_000, Number(process.env.LLM_WIKI_PUBLISH_TIMEOUT_MS || 30 * 60 * 1000));
+const LLM_WIKI_PUBLISH_POLL_MS = Math.max(500, Number(process.env.LLM_WIKI_PUBLISH_POLL_MS || 5_000));
+const LLM_WIKI_SETTLE_WINDOW_MS = Math.max(5_000, Number(process.env.LLM_WIKI_SETTLE_WINDOW_MS || 60_000));
+const PUBLISH_QUEUE_STAGES = new Set(["auto_publish_queued", "hive_running"]);
+const RECOVERABLE_PUBLISH_STAGES = new Set(["auto_publish_queued", "hive_running"]);
+const publishQueue = [];
+let activePublishCaseId = null;
+let publishWorkerPromise = null;
 let llmWikiHealthCache = null;
 
 function normalizeProvider(value) {
@@ -83,6 +90,10 @@ function prepareCliSpawn(command, args) {
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+function sleep(ms) {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
 }
 
 function todayDate() {
@@ -555,6 +566,34 @@ function rowToCase(row) {
   };
 }
 
+function publishQueueState() {
+  return {
+    active_case_id: activePublishCaseId,
+    queued_case_ids: publishQueue.map((entry) => entry.caseId),
+  };
+}
+
+function decorateCaseWithQueueState(item) {
+  const state = publishQueueState();
+  const queuedIndex = state.queued_case_ids.indexOf(item.id);
+  const isActive = state.active_case_id === item.id;
+  const isQueued = queuedIndex !== -1;
+  return {
+    ...item,
+    publish_queue: {
+      is_active: isActive,
+      is_queued: isQueued,
+      position: isActive ? 0 : (isQueued ? queuedIndex + 1 : null),
+      active_case_id: state.active_case_id,
+      total_waiting: state.queued_case_ids.length,
+    },
+  };
+}
+
+function decorateCasesWithQueueState(items) {
+  return items.map(decorateCaseWithQueueState);
+}
+
 async function getCase(caseId) {
   const row = await one("select * from workflow_cases where id = ?", [caseId]);
   if (!row) throw Object.assign(new Error("Workflow case not found"), { status: 404 });
@@ -563,7 +602,7 @@ async function getCase(caseId) {
 
 async function listCases() {
   const rows = await query("select * from workflow_cases order by updated_at desc, id desc");
-  return rows.map(rowToCase);
+  return decorateCasesWithQueueState(rows.map(rowToCase));
 }
 
 async function listEvents(caseId) {
@@ -611,6 +650,15 @@ async function createEvent(caseId, actorEmail, eventType, details) {
      values (?, ?, ?, ?, ?)`,
     [caseId, actorEmail, eventType, details, sqlDate()],
   );
+}
+
+function isCaseQueuedOrRunning(caseId) {
+  const normalizedCaseId = Number(caseId);
+  return activePublishCaseId === normalizedCaseId || publishQueue.some((entry) => entry.caseId === normalizedCaseId);
+}
+
+function isPublishQueueBusy() {
+  return activePublishCaseId !== null || publishQueue.length > 0;
 }
 
 async function ensureKnowledgeItemsTable() {}
@@ -1817,50 +1865,91 @@ async function approve(caseId, actor) {
   let caseRow = await getCase(caseId);
   if (caseRow.pr_verdict !== "PASS") throw Object.assign(new Error("Draft is not ready for approval"), { status: 409 });
   if (!caseRow.synthesis_path) throw Object.assign(new Error("Approved note is missing"), { status: 409 });
+  if (isCaseQueuedOrRunning(caseId)) throw Object.assign(new Error("This case is already in the publish queue"), { status: 409 });
   caseRow = await updateCase(caseId, { current_stage: "auto_publish_queued", approval_status: "approved", last_error: "" });
   await createEvent(caseId, actor.email, "approval", `Approved note for Hive_Agent handoff: ${caseRow.synthesis_path}`);
-  queueBackgroundPublish(caseId, actor);
+  await createEvent(caseId, actor.email, "auto_publish", "Case added to the sequential publish queue");
+  enqueuePublishCase(caseId, actor.email);
   return caseRow;
 }
 
-function hasBackgroundPublish(caseId) {
-  return backgroundPublishRuns.has(Number(caseId));
+async function restorePublishQueue() {
+  const rows = await query(
+    `select id, owner_email, current_stage
+       from workflow_cases
+      where approval_status = 'approved'
+        and pr_verdict = 'PASS'
+        and current_stage in (?, ?)
+      order by updated_at asc, id asc`,
+    [...RECOVERABLE_PUBLISH_STAGES],
+  );
+  if (!rows.length) return;
+  for (const row of rows) {
+    await updateCase(row.id, { current_stage: "auto_publish_queued" }).catch(() => {});
+    enqueuePublishCase(row.id, row.owner_email || "system@hiveweb.local");
+  }
 }
 
-function queueBackgroundPublish(caseId, actor) {
+function enqueuePublishCase(caseId, actorEmail) {
   const normalizedCaseId = Number(caseId);
-  if (backgroundPublishRuns.has(normalizedCaseId)) return false;
-  const run = (async () => {
-    await createEvent(normalizedCaseId, actor.email, "auto_publish", "Background Hive_Agent + Bee_Agent run queued after approval");
+  if (isCaseQueuedOrRunning(normalizedCaseId)) return false;
+  publishQueue.push({ caseId: normalizedCaseId, actorEmail: actorEmail || "system@hiveweb.local" });
+  ensurePublishWorker();
+  return true;
+}
+
+function ensurePublishWorker() {
+  if (publishWorkerPromise) return publishWorkerPromise;
+  publishWorkerPromise = runPublishQueue()
+    .catch((error) => {
+      process.stderr.write(`[publish-queue] ${String(error?.stack || error?.message || error)}\n`);
+    })
+    .finally(() => {
+      publishWorkerPromise = null;
+      if (publishQueue.length) ensurePublishWorker();
+    });
+  return publishWorkerPromise;
+}
+
+async function runPublishQueue() {
+  while (publishQueue.length) {
+    const entry = publishQueue.shift();
+    if (!entry) continue;
+    const caseId = Number(entry.caseId);
+    const actor = { email: entry.actorEmail || "system@hiveweb.local" };
+    activePublishCaseId = caseId;
+    await createEvent(caseId, actor.email, "auto_publish", "Publish queue started processing this case");
     try {
-      await updateCase(normalizedCaseId, { current_stage: "hive_running", last_error: "" });
-      await createEvent(normalizedCaseId, actor.email, "hive_agent", "Background Hive_Agent execution started");
-      await runHive(normalizedCaseId, actor);
-      await updateCase(normalizedCaseId, { current_stage: "bee_running", last_error: "" });
-      await createEvent(normalizedCaseId, actor.email, "bee_agent", "Background Bee_Agent execution started");
-      await runBee(normalizedCaseId, actor);
-      await createEvent(normalizedCaseId, actor.email, "auto_publish", "Background publish completed");
+      await updateCase(caseId, { current_stage: "hive_running", last_error: "" });
+      await createEvent(caseId, actor.email, "hive_agent", "Queued Hive_Agent execution started");
+      const caseRow = await runHive(caseId, actor);
+      await updateCase(caseId, { current_stage: "llm_wiki_waiting", last_error: "" });
+      await createEvent(
+        caseId,
+        actor.email,
+        "llm_wiki_wait",
+        `Hive handoff completed. Bee worker is waiting for a new source matching ${basename(caseRow.llm_wiki_path || caseRow.synthesis_path)} in wiki/sources`,
+      );
     } catch (error) {
-      const caseRow = await getCase(normalizedCaseId).catch(() => null);
+      const caseRow = await getCase(caseId).catch(() => null);
       const fallbackStage = caseRow?.handoff_path ? "hive_staged" : "approved";
-      await updateCase(normalizedCaseId, {
-        current_stage: caseRow?.current_stage && caseRow.current_stage !== "hive_running" && caseRow.current_stage !== "bee_running"
+      await updateCase(caseId, {
+        current_stage: caseRow?.current_stage && !PUBLISH_QUEUE_STAGES.has(caseRow.current_stage)
           ? caseRow.current_stage
           : fallbackStage,
         last_error: error.message || "Background publish failed",
       }).catch(() => {});
       await createEvent(
-        normalizedCaseId,
+        caseId,
         actor.email,
         "auto_publish_error",
         String(error?.stack || error?.message || error || "Background publish failed"),
       ).catch(() => {});
     } finally {
-      backgroundPublishRuns.delete(normalizedCaseId);
+      activePublishCaseId = null;
+      await sleep(50);
     }
-  })();
-  backgroundPublishRuns.set(normalizedCaseId, run);
-  return true;
+  }
 }
 
 async function getLlmWikiHealth() {
@@ -1914,12 +2003,21 @@ async function resolveLlmWikiProject() {
   }) || projectsPayload.currentProject || null;
 }
 
-async function confirmLlmWikiIngested({ llmWikiTarget, title, sourcePath }) {
+async function confirmLlmWikiIngested({
+  llmWikiTarget,
+  title,
+  sourcePath,
+  timeoutMs = 8_000,
+  pollMs = 500,
+}) {
   const normalizedTarget = String(llmWikiTarget || "").replaceAll("\\", "/");
   const expectedWikiSourcePath = normalizedTarget
     ? `wiki/sources/${basename(normalizedTarget)}`
     : "";
   const fallbackAbsolutePath = expectedWikiSourcePath ? resolve(LLM_WIKI_PROJECT_ROOT, expectedWikiSourcePath) : "";
+  let lastCandidateFingerprint = "";
+  let stableConfirmations = 0;
+  let sawCandidate = false;
 
   const attemptConfirm = async () => {
     if (fallbackAbsolutePath && await fileExists(fallbackAbsolutePath)) {
@@ -1972,15 +2070,104 @@ async function confirmLlmWikiIngested({ llmWikiTarget, title, sourcePath }) {
     return null;
   };
 
-  const deadline = Date.now() + 8000;
+  const candidateFingerprint = async (candidate) => {
+    const absolutePath = resolve(LLM_WIKI_PROJECT_ROOT, String(candidate.resultPath || ""));
+    if (!ensureWithinRoot(absolutePath, LLM_WIKI_PROJECT_ROOT)) return null;
+    const fileStat = await stat(absolutePath);
+    const page = await loadLlmWikiPageByAbsolutePath(absolutePath);
+    const stagedAbsolutePath = normalizedTarget ? resolve(ROOT, normalizedTarget) : "";
+    const stagedStat = stagedAbsolutePath && await fileExists(stagedAbsolutePath)
+      ? await stat(stagedAbsolutePath)
+      : null;
+    const expectedSourceName = basename(normalizedTarget || sourcePath || "");
+    const sourceNames = Array.isArray(page.sources) ? page.sources.map((entry) => basename(String(entry))) : [];
+    const provenanceConfirmed = candidate.resultPath === expectedWikiSourcePath
+      || sourceNames.includes(expectedSourceName);
+    const generationErrors = [];
+    if (!String(page.title || "").trim() || slugify(page.title) === "untitled") generationErrors.push("missing generated title");
+    if (String(page.body || "").trim().length < 80) generationErrors.push("generated body is empty or too short");
+    if (!String(page.summary || "").trim()) generationErrors.push("missing generated summary");
+    if (!provenanceConfirmed) generationErrors.push(`generated page does not reference source ${expectedSourceName || "[unknown]"}`);
+    if (stagedStat && fileStat.mtimeMs < stagedStat.mtimeMs) generationErrors.push("generated page is older than the staged source");
+    if (generationErrors.length) {
+      return {
+        absolutePath,
+        generationErrors,
+        fingerprint: "",
+        ageMs: Math.max(0, Date.now() - fileStat.mtimeMs),
+      };
+    }
+    const relatedCount = Array.isArray(page.related) ? page.related.length : 0;
+    return {
+      absolutePath,
+      fingerprint: [
+        candidate.resultPath,
+        String(fileStat.size),
+        String(Math.round(fileStat.mtimeMs)),
+        String(page.title || ""),
+        String(page.summary || ""),
+        String(page.links?.length || 0),
+        String(relatedCount),
+      ].join("|"),
+      ageMs: Math.max(0, Date.now() - fileStat.mtimeMs),
+      generationErrors: [],
+    };
+  };
+
+  const deadline = Date.now() + Math.max(500, Number(timeoutMs) || 8_000);
   while (Date.now() < deadline) {
     const confirmed = await attemptConfirm();
-    if (confirmed) return confirmed;
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 500));
+    if (confirmed) {
+      sawCandidate = true;
+      try {
+        const details = await candidateFingerprint(confirmed);
+        if (details?.generationErrors?.length) {
+          lastCandidateFingerprint = `invalid:${details.generationErrors.join("|")}`;
+          stableConfirmations = 0;
+          await sleep(Math.max(250, Number(pollMs) || 500));
+          continue;
+        }
+        if (details?.fingerprint) {
+          if (details.fingerprint === lastCandidateFingerprint) stableConfirmations += 1;
+          else stableConfirmations = 1;
+          lastCandidateFingerprint = details.fingerprint;
+          if (details.ageMs >= LLM_WIKI_SETTLE_WINDOW_MS && stableConfirmations >= 2) {
+            return {
+              ...confirmed,
+              readiness: `${confirmed.readiness || "confirmed"}+settled`,
+            };
+          }
+        }
+      } catch {}
+    }
+    await sleep(Math.max(250, Number(pollMs) || 500));
   }
 
   const confirmed = await attemptConfirm();
-  if (confirmed) return confirmed;
+  if (confirmed) {
+    sawCandidate = true;
+    try {
+      const details = await candidateFingerprint(confirmed);
+      if (details?.generationErrors?.length) {
+        throw Object.assign(
+          new Error(`llm_wiki output exists but generation validation failed: ${details.generationErrors.join("; ")}`),
+          { status: 409 },
+        );
+      }
+      if (details?.fingerprint && details.ageMs >= LLM_WIKI_SETTLE_WINDOW_MS && details.fingerprint === lastCandidateFingerprint) {
+        return {
+          ...confirmed,
+          readiness: `${confirmed.readiness || "confirmed"}+settled`,
+        };
+      }
+    } catch {}
+  }
+  if (sawCandidate) {
+    throw Object.assign(
+      new Error(`llm_wiki page exists but is still changing; Bee_Agent will wait until the page is stable for ${Math.round(LLM_WIKI_SETTLE_WINDOW_MS / 1000)}s`),
+      { status: 409 },
+    );
+  }
   throw Object.assign(new Error("llm_wiki has not ingested this note yet, and no published wiki page exists on disk yet"), { status: 409 });
 }
 
@@ -2003,6 +2190,8 @@ async function loadLlmWikiPageByAbsolutePath(absolutePath) {
     chip: String(data.chip || ""),
     status: String(data.status || "review"),
     tags: Array.isArray(data.tags) ? data.tags : [],
+    related: Array.isArray(data.related) ? data.related : [],
+    sources: Array.isArray(data.sources) ? data.sources : [],
     body: normalizedBody,
     summary: firstSummary(normalizedBody),
     links: extractWikiLinks(normalizedBody),
@@ -2409,31 +2598,17 @@ async function runHive(caseId, actor) {
   return caseRow;
 }
 
-async function runBee(caseId, actor) {
-  let caseRow = await getCase(caseId);
+async function queueBee(caseId, actor) {
+  const caseRow = await getCase(caseId);
   if (!caseRow.synthesis_path) throw Object.assign(new Error("No approved note is available for Bee_Agent"), { status: 409 });
   if (!caseRow.handoff_path) throw Object.assign(new Error("No Hive_Agent handoff payload is available for Bee_Agent"), { status: 409 });
-  const synthesisAbsolute = resolve(ROOT, caseRow.synthesis_path);
-  const result = await runAgent("bee_agent", synthesisAbsolute);
-  const details = summarizeExec(result);
-  const beeReportRelative = extractExecField(details, "BEE_REPORT") || `workspace/report/coding_report_${basename(caseRow.synthesis_path)}`;
-  const beePagePath = extractExecField(details, "BEE_PAGE") || await readReportField(beeReportRelative, "Auto-published page");
-  if (!beePagePath || beePagePath === "[none]") {
-    throw Object.assign(new Error("Bee_Agent did not report a published website page"), { status: 409 });
-  }
-  caseRow = await updateCase(caseId, {
-    handoff_path: caseRow.handoff_path,
-    bee_page_path: beePagePath,
-    bee_report_path: beeReportRelative,
-    current_stage: "published",
-    last_error: "",
-  });
-  await createEvent(caseId, actor.email, "bee_agent", details);
-  return caseRow;
+  const queued = await updateCase(caseId, { current_stage: "llm_wiki_waiting", last_error: "" });
+  await createEvent(caseId, actor.email, "llm_wiki_wait", "Bee_Agent was queued for the independent source watcher");
+  return queued;
 }
 
 async function caseToJson(row, includeFiles = false) {
-  const item = rowToCase(row);
+  const item = decorateCaseWithQueueState(rowToCase(row));
   if (!includeFiles) return item;
   return {
     ...item,
@@ -2615,14 +2790,14 @@ async function handle(request, response) {
       }
       if (request.method === "POST" && action === "run-hive") {
         const user = await requireRole(request, "senior");
-        if (hasBackgroundPublish(caseId)) throw Object.assign(new Error("Background publish is already running for this case"), { status: 409 });
+        if (isPublishQueueBusy()) throw Object.assign(new Error("The sequential publish queue is busy"), { status: 409 });
         sendJson(response, 200, { case: await caseToJson(await runHive(caseId, user), true) });
         return;
       }
       if (request.method === "POST" && action === "run-bee") {
         const user = await requireRole(request, "senior");
-        if (hasBackgroundPublish(caseId)) throw Object.assign(new Error("Background publish is already running for this case"), { status: 409 });
-        sendJson(response, 200, { case: await caseToJson(await runBee(caseId, user), true) });
+        if (isPublishQueueBusy()) throw Object.assign(new Error("The sequential publish queue is busy"), { status: 409 });
+        sendJson(response, 200, { case: await caseToJson(await queueBee(caseId, user), true) });
         return;
       }
     }
@@ -2666,6 +2841,7 @@ async function handle(request, response) {
 }
 
 await initDb();
+await restorePublishQueue();
 await runStartupProbes();
 
 createServer(handle).listen(PORT, "127.0.0.1", () => {
