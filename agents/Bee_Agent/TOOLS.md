@@ -78,9 +78,30 @@ The host also calls this tool automatically before every model call.
 }
 ```
 
-## 7. write_file
-- **Purpose:** Create or replace one repository file.
+## 7. edit_file
+- **Purpose:** Apply bounded line edits to source markdown.
+- **Usage:** Prefer this for semantic repairs, highlights/callouts, wording fixes, metadata/link repair, and missing markdown tables.
+- **Restriction:** Do not edit generated HTML, website layout, CSS, app code, or build pipeline files.
+- **Edit actions:** `replace_lines`, `delete_lines`, `insert_before_line`, `insert_after_line`.
+
+```coding_agent_tool
+{
+  "tool": "edit_file",
+  "path": "workspace/llm_wiki/projects/hive-web/wiki/sources/example.md",
+  "edits": [
+    {
+      "action": "insert_after_line",
+      "line": 12,
+      "content": "> [!NOTE]\n> Main takeaway: keep the DMA cache boundary explicit before enabling transfer."
+    }
+  ]
+}
+```
+
+## 8. write_file
+- **Purpose:** Create or replace one complete repository source file when line edits are not enough.
 - **Usage:** Must be emitted as a fenced `coding_agent_tool` JSON block.
+- **Restriction:** The host refuses writes under `apps/website/`; Bee must let `build-pages.mjs` own generated layout.
 - **Required fields:**
   - `tool`
   - `path`
@@ -111,11 +132,12 @@ The supported control lines are:
 
 Any valid `coding_agent_tool` call causes the host to schedule the next turn with tool output injected unless the response explicitly ends with `STATUS: COMPLETE`. Still include the status line when possible.
 
-## 8. sync_graph_node
-- **Purpose:** Sync the current graph node into `knowledge_items` without generating HTML.
-- **Usage:** Use this before writing the complete page under `apps/website/knowledge/<slug>/index.html`.
-- **Behavior:** The host runs semantic validation, inserts or updates the knowledge item, and returns the exact page path. After Bee writes it, the server refreshes only the marked Library and TOC regions.
-- **Slug rule:** Use the exact fragment path returned by the host. Do not derive a slug from a numbered source filename.
+## 9. sync_graph_node
+- **Purpose:** Sync the current graph node into `knowledge_items` and run `apps/website/build-pages.mjs`.
+- **Usage:** Use this after the source markdown is acceptable.
+- **Behavior:** The host runs semantic validation, inserts or updates the knowledge item, builds generated HTML in the existing website format, returns the generated page path, and injects a `read_built_page` excerpt for Bee to inspect.
+- **Completion rule:** Bee must read the generated page excerpt from the next observation before `verify_page` and before marking the graph node `COMPLETE`.
+- **Slug rule:** Verify the exact generated slug/path returned by the host. Do not derive a slug from a numbered source filename.
 
 ```coding_agent_tool
 {
@@ -124,39 +146,35 @@ Any valid `coding_agent_tool` call causes the host to schedule the next turn wit
 }
 ```
 
-## 9. run_build_or_sync
-- **Purpose:** Execute the narrowest available sync, import, or build step when the host allows command execution.
-- **Usage:** Legacy fallback only. Do not use for normal website page publishing because Bee authors the complete page.
-- **Behavior:** The host syncs the current source into `knowledge_items` when applicable, runs the website build, and returns the generated page path when one exists.
-
-```coding_agent_tool
-{
-  "tool": "run_build_or_sync",
-  "path": "workspace/llm_wiki/projects/hive-web/wiki/sources/example.md"
-}
-```
-
-## 10. publish_graph_node
-- **Purpose:** Publish the current graph node into the website knowledge library.
-- **Usage:** Legacy fallback only. Do not use for normal website page publishing because Bee authors the complete page. Use `sync_graph_node` plus `write_file`.
-- **Behavior:** The host runs semantic validation first. It blocks publish when the source still has stale `related` references, unresolved wikilinks, invalid metadata arrays, missing title, missing derivable summary, or too little body content. If validation passes, the host publishes the node's page set through the `llm_wiki page -> knowledge_items -> build-pages.mjs` pipeline.
-
-```coding_agent_tool
-{
-  "tool": "publish_graph_node",
-  "path": "workspace/llm_wiki/projects/hive-web/wiki/sources/example.md"
-}
-```
-
-## 11. verify_page
+## 10. verify_page
 - **Purpose:** Verify that a generated knowledge page exists and is readable.
-- **Usage:** Emit after `publish_graph_node` or `run_build_or_sync`, using either `path` or `slug`.
-- **Behavior:** Verification checks file existence, readability, CSS coverage, required website shell parts, absolute local assets, no external visual dependencies, no workspace filesystem links, semantic title, substantial body content, source metadata markers, highlight/callout presence, usable table of contents, table use for structured content, and absence of marketing hero layouts.
+- **Usage:** Emit after `sync_graph_node`, using either `path` or `slug`.
+- **Behavior:** Verification checks file existence, readability, existing website shell parts, absolute local assets, no external visual dependencies, no workspace filesystem links, semantic title, substantial body content, source metadata markers, highlight/callout presence, usable table of contents, table use for structured content, and absence of marketing hero layouts.
 
 ```coding_agent_tool
 {
   "tool": "verify_page",
   "slug": "example"
+}
+```
+
+## 11. llm_wiki API tools
+- **Purpose:** Query the local llm-wiki runtime for evidence, files, search results, graph edges, and rescan state before repairing source markdown.
+- **Tools:**
+  - `llm_wiki_health`: `GET /api/v1/health`
+  - `llm_wiki_projects`: `GET /api/v1/projects`
+  - `llm_wiki_list_files`: `GET /api/v1/projects/{id}/files`
+  - `llm_wiki_read_file`: `GET /api/v1/projects/{id}/files/content`
+  - `llm_wiki_search`: `POST /api/v1/projects/{id}/search`
+  - `llm_wiki_graph`: `GET /api/v1/projects/{id}/graph`
+  - `llm_wiki_rescan`: `POST /api/v1/projects/{id}/sources/rescan`
+
+```coding_agent_tool
+{
+  "tool": "llm_wiki_search",
+  "query": "DMA cache boundary",
+  "topK": 5,
+  "includeContent": true
 }
 ```
 
@@ -172,4 +190,4 @@ Any valid `coding_agent_tool` call causes the host to schedule the next turn wit
 ---
 
 If running in a text-only harness, the host should inject repository context into the conversation
-and accept file writes plus publish/build/verify actions through fenced `coding_agent_tool` JSON blocks.
+and accept source edits plus sync/build/verify actions through fenced `coding_agent_tool` JSON blocks.

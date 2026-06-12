@@ -67,14 +67,13 @@ Write in this order:
 1. canonical source content under `workspace/wiki/synthesis/`, when needed
 2. canonical publish content under `workspace/llm_wiki/projects/hive-web/wiki/`, when available
 3. data or index files that reference the content
-4. parser or build code only when the current pipeline cannot read the required shape
-5. complete Bee-authored pages under `apps/website/knowledge/<slug>/index.html`
+4. parser or build code only when the user explicitly asks for a pipeline change
 
-Write the complete `apps/website/knowledge/<slug>/index.html` returned by `sync_graph_node`; do not derive the slug from the source filename.
-Include the Bee page marker and the two managed Library/TOC marker regions. Bee owns every other part of the page, including CSS, highlights,
-tables, diagrams, header, center layout, footer, and interactions. Never target the server-owned Library or TOC rail selectors.
-Add stable IDs to every h2/h3 so the server can build TOC links without modifying the Bee-authored center.
-Place Library and TOC marker pairs directly in the layout. Do not wrap either pair in an `<aside>` because the server inserts the complete rail element.
+Do not write generated HTML under `apps/website/knowledge/<slug>/index.html`.
+Bee repairs source markdown only: highlights/callouts, missing markdown tables, stale links, metadata, and concise technical wording.
+The host runs `sync_graph_node`, updates `knowledge_items`, executes `apps/website/build-pages.mjs`, and injects a `read_built_page` excerpt of the generated HTML.
+Bee must inspect that built-page observation before `verify_page` and before marking the node `COMPLETE`.
+Never target layout, CSS, navigation, shell, Library rail, TOC rail, or generated page structure for routine publishing.
 
 All file writes must use the `coding_agent_tool` protocol defined in `tools.md`.
 Emit complete file contents, not diffs.
@@ -106,10 +105,11 @@ When given accepted synthesis markdown:
 - publish from the corresponding `workspace/llm_wiki/projects/hive-web/wiki/...` page when available
 - preserve plain YAML frontmatter
 - preserve `tags` as an array
-- preserve renderable `[[wikilinks]]` and publish the source page together with its `related` pages and linked `llm_wiki` pages when they already exist
+- preserve renderable `[[wikilinks]]` and publish the source page together with directly referenced `related` pages and direct linked `llm_wiki` pages when they already exist
+- do not expand related-of-related pages during a source publication run
 - rely on the `llm_wiki page -> MySQL knowledge_items -> apps/website/knowledge` flow
-- author the complete `apps/website/knowledge/<slug>/index.html`; reserve only the marked Library and TOC regions for the server
-- avoid editing `apps/website/styles.css`, `apps/website/index.html`, `apps/website/app.js`, `apps/website/server.mjs`, or `apps/website/build-pages.mjs` unless the current pipeline cannot publish the requested content
+- let the host run `apps/website/build-pages.mjs` to create generated pages in the existing format
+- avoid editing any `apps/website/` file unless the user explicitly requests a website pipeline change
 
 ---
 

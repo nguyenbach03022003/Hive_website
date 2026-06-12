@@ -661,7 +661,18 @@ function isPublishQueueBusy() {
   return activePublishCaseId !== null || publishQueue.length > 0;
 }
 
-async function ensureKnowledgeItemsTable() {}
+async function ensureKnowledgeItemsTable() {
+  const columns = await query("show columns from knowledge_items");
+  const names = new Set(columns.map((column) => column.Field));
+  const additions = [
+    ["related_json", "alter table knowledge_items add column related_json json null after tags_json"],
+    ["wikilinks_json", "alter table knowledge_items add column wikilinks_json json null after related_json"],
+    ["sources_json", "alter table knowledge_items add column sources_json json null after wikilinks_json"],
+  ];
+  for (const [name, sql] of additions) {
+    if (!names.has(name)) await execute(sql);
+  }
+}
 
 function buildBeePublishPayload({ sourcePath, llmWikiTarget, mode, status, verification, content }) {
   const { data, body } = parseFrontmatter(content);
@@ -684,6 +695,9 @@ function buildBeePublishPayload({ sourcePath, llmWikiTarget, mode, status, verif
       chip: String(data.chip || ""),
       status: String(data.status || "draft"),
       tags,
+      related: Array.isArray(data.related) ? data.related : [],
+      sources: Array.isArray(data.sources) ? data.sources : [],
+      links: extractWikiLinks(body),
       summary: firstSummary(body),
       body,
       source_path: sourcePath,
@@ -699,8 +713,8 @@ async function writeKnowledgeItemFromBeePayload(payload) {
   }
   await execute(
     `insert into knowledge_items
-       (slug, title, type, project, chip, status, tags_json, summary, body, source_path, updated_at)
-     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       (slug, title, type, project, chip, status, tags_json, related_json, wikilinks_json, sources_json, summary, body, source_path, updated_at)
+     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      on duplicate key update
        slug = values(slug),
        title = values(title),
@@ -709,6 +723,9 @@ async function writeKnowledgeItemFromBeePayload(payload) {
        chip = values(chip),
        status = values(status),
        tags_json = values(tags_json),
+       related_json = values(related_json),
+       wikilinks_json = values(wikilinks_json),
+       sources_json = values(sources_json),
        summary = values(summary),
        body = values(body),
        source_path = values(source_path),
@@ -721,6 +738,9 @@ async function writeKnowledgeItemFromBeePayload(payload) {
       item.chip || "",
       item.status || "draft",
       JSON.stringify(Array.isArray(item.tags) ? item.tags : []),
+      JSON.stringify(Array.isArray(item.related) ? item.related : []),
+      JSON.stringify(Array.isArray(item.links) ? item.links : extractWikiLinks(item.body || "")),
+      JSON.stringify(Array.isArray(item.sources) ? item.sources : []),
       item.summary || "",
       item.body,
       item.source_path,
@@ -1954,12 +1974,23 @@ async function runPublishQueue() {
 
 async function getLlmWikiHealth() {
   if (llmWikiHealthCache) return llmWikiHealthCache;
-  const response = await fetch(`${LLM_WIKI_API_BASE}/health`, {
-    headers: { "Content-Type": "application/json" },
-  });
-  if (!response.ok) throw new Error(`llm_wiki health failed: ${response.status}`);
-  llmWikiHealthCache = await response.json();
-  return llmWikiHealthCache;
+  const attempts = [false];
+  if (LLM_WIKI_API_TOKEN) attempts.push(true);
+  let lastStatus = 0;
+
+  for (const withAuth of attempts) {
+    const headers = { "Content-Type": "application/json" };
+    if (withAuth) headers.Authorization = `Bearer ${LLM_WIKI_API_TOKEN}`;
+    const response = await fetch(`${LLM_WIKI_API_BASE}/health`, { headers });
+    if (response.ok) {
+      llmWikiHealthCache = await response.json();
+      return llmWikiHealthCache;
+    }
+    lastStatus = response.status;
+    if (response.status !== 401 && response.status !== 403) break;
+  }
+
+  throw new Error(`llm_wiki health failed: ${lastStatus || "unknown"}`);
 }
 
 async function callLlmWikiApi(path, options = {}) {
@@ -2488,6 +2519,9 @@ async function publishLlmWikiPageToKnowledge(wikiPage, basePayload) {
       chip: wikiPage.chip,
       status: wikiPage.status,
       tags: wikiPage.tags,
+      related: wikiPage.related,
+      sources: wikiPage.sources,
+      links: wikiPage.links,
       summary: wikiPage.summary,
       body: wikiPage.body,
       source_path: wikiPage.relativePath,

@@ -42,6 +42,7 @@ from runner import (  # type: ignore[import-not-found]
     extract_coding_agent_tool_calls,
     format_repo_relative_or_absolute,
     get_source_graph,
+    graph_node_is_terminal,
     is_relative_to,
     merge_source_graph_progress,
     normalize_synthesis_frontmatter,
@@ -210,8 +211,9 @@ def create_coding_graph(client: BaseClient, config: RunnerConfig):
         if not isinstance(graph_progress, dict):
             graph_progress = {}
         graph_progress = {str(key): str(value) for key, value in graph_progress.items()}
+        graph_progress = refresh_source_graph_progress(config, source_graph, graph_progress)
         current_node = next(
-            (node for node in source_graph if graph_progress.get(str(node["id"])) != "COMPLETE"),
+            (node for node in source_graph if not graph_node_is_terminal(graph_progress, node["id"])),
             None,
         )
         current_node_path = synthesis_path
@@ -259,6 +261,14 @@ def create_coding_graph(client: BaseClient, config: RunnerConfig):
             )
             if published_candidate:
                 auto_published_page = published_candidate
+        elif diagnostics:
+            tool_observations = state_payload.get("tool_observations", [])
+            if not isinstance(tool_observations, list):
+                tool_observations = []
+            state_payload["tool_observations"] = [
+                *tool_observations,
+                "tool_parser: invalid coding_agent_tool JSON was ignored. Retry once with strict JSON fields and no comments/trailing commas.",
+            ][-24:]
 
         all_written_paths = unique_paths([Path(path) for path in state["all_written_paths"]] + turn_written_paths)
         turn_checks = verify_coding_agent_outputs(turn_written_paths)
@@ -301,7 +311,7 @@ def create_coding_graph(client: BaseClient, config: RunnerConfig):
             write_coding_agent_state(coding_agent_state_path(config, synthesis_path), state_payload)
 
         graph_complete = bool(source_graph) and all(
-            graph_progress.get(str(node["id"])) == "COMPLETE" for node in source_graph
+            graph_node_is_terminal(graph_progress, node["id"]) for node in source_graph
         )
         if status == "COMPLETE" and not graph_complete:
             all_diagnostics.append("Bee_Agent returned STATUS: COMPLETE before every graph node was marked COMPLETE.")

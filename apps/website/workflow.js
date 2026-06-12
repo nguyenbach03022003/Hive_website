@@ -227,7 +227,11 @@ function renderSummary() {
 
 function fillEditor(id, value) {
   const node = document.getElementById(id);
-  if (node) node.value = value || "";
+  if (!node) return;
+  const nextValue = value || "";
+  const isFocusedEditable = document.activeElement === node && !node.readOnly && !node.disabled;
+  if (isFocusedEditable) return;
+  if (node.value !== nextValue) node.value = nextValue;
 }
 
 function formatTraceRuns(traceRuns = []) {
@@ -505,7 +509,10 @@ function renderDetail() {
   setPaneVisibility("hive-content", "hive-empty", Boolean(item.files?.hive_report || item.files?.handoff));
   setPaneVisibility("bee-content", "bee-empty", Boolean(item.files?.bee_report));
   setPaneVisibility("trace-content", "trace-empty", Boolean(item.trace_runs?.length));
-  buildQuestionQuiz(hasApprovedNote ? "" : (item.files?.question || ""));
+  const questionEditor = document.getElementById("question-content");
+  const questionQuiz = document.getElementById("question-quiz");
+  const isEditingQuestion = document.activeElement === questionEditor || questionQuiz?.contains(document.activeElement);
+  if (!isEditingQuestion) buildQuestionQuiz(hasApprovedNote ? "" : (item.files?.question || ""));
 
   document.getElementById("save-draft-button").disabled = !item.draft_path;
   document.getElementById("save-question-button").disabled = !item.draft_path || hasApprovedNote;

@@ -1024,7 +1024,7 @@ def launch_trace_gui(trace_dir: Path, poll_interval: float) -> int:
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            self._write_body(body)
 
         def _send_json(self, payload: dict[str, object]) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1033,7 +1033,13 @@ def launch_trace_gui(trace_dir: Path, poll_interval: float) -> int:
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            self._write_body(body)
+
+        def _write_body(self, body: bytes) -> None:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                return
 
     try:
         server = ThreadingHTTPServer(("127.0.0.1", 0), TraceViewerHandler)

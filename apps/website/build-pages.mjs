@@ -2,7 +2,7 @@ import "dotenv/config";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { closePool, query } from "../../shared/mysql.mjs";
+import { closePool, execute, query } from "../../shared/mysql.mjs";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const ROOT = resolve(__dirname, "..", "..");
@@ -39,7 +39,7 @@ function slugify(value) {
 }
 
 function resolveWikiLinkTarget(label, linkIndex) {
-  const normalized = String(label || "").trim();
+  const normalized = String(label || "").split("|", 1)[0].trim();
   return linkIndex.get(normalized.toLowerCase()) || linkIndex.get(slugify(normalized)) || null;
 }
 
@@ -315,6 +315,12 @@ function buildLinkIndex(items) {
       index.set(sourceStem.toLowerCase(), slug);
       index.set(slugify(sourceStem), slug);
     }
+    if (item.source_path) {
+      const sourcePath = String(item.source_path).replaceAll("\\", "/");
+      index.set(sourcePath.toLowerCase(), slug);
+      index.set(slugify(sourcePath), slug);
+      index.set(slugify(sourcePath.replace(/\.md$/i, "")), slug);
+    }
   }
   return index;
 }
@@ -324,7 +330,36 @@ function extractWikiLinks(markdown = "") {
   return [...new Set(matches.map((entry) => entry.slice(2, -2).trim()).filter(Boolean))];
 }
 
-function relatedItemsFor(item, items, limit = 6) {
+function parseJsonArray(value) {
+  if (Array.isArray(value)) return value.map(String).filter(Boolean);
+  if (typeof value === "string" && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function relationReferences(item) {
+  return [
+    ...parseJsonArray(item.related_json),
+    ...parseJsonArray(item.wikilinks_json),
+  ];
+}
+
+function relationSlugs(item, linkIndex) {
+  const slugs = new Set();
+  for (const reference of relationReferences(item)) {
+    const slug = resolveWikiLinkTarget(reference, linkIndex);
+    if (slug && slug !== item.slug) slugs.add(slug);
+  }
+  return slugs;
+}
+
+function fallbackRelatedItemsFor(item, items, limit = 6) {
   const itemTags = new Set(allTags(item).map((tag) => String(tag).toLowerCase()));
   const itemLinks = new Set(extractWikiLinks(item.body || "").map((entry) => entry.toLowerCase()));
   const itemProject = String(item.project || "").trim().toLowerCase();
@@ -352,6 +387,33 @@ function relatedItemsFor(item, items, limit = 6) {
     .sort((left, right) => right.score - left.score || String(left.entry.title || "").localeCompare(String(right.entry.title || "")))
     .slice(0, limit)
     .map((candidate) => candidate.entry);
+}
+
+function relatedItemsFor(item, items, limit = 6) {
+  const linkIndex = buildLinkIndex(items);
+  const bySlug = new Map(items.map((entry) => [String(entry.slug || ""), entry]));
+  const selected = [];
+  const selectedSlugs = new Set([String(item.slug || "")]);
+
+  const addSlug = (slug) => {
+    const entry = bySlug.get(slug);
+    if (!entry || selectedSlugs.has(slug) || selected.length >= limit) return;
+    selected.push(entry);
+    selectedSlugs.add(slug);
+  };
+
+  for (const slug of relationSlugs(item, linkIndex)) addSlug(slug);
+
+  for (const entry of items) {
+    if (selected.length >= limit || entry.slug === item.slug) continue;
+    if (relationSlugs(entry, linkIndex).has(item.slug)) addSlug(entry.slug);
+  }
+
+  for (const entry of fallbackRelatedItemsFor(item, items, limit)) {
+    addSlug(entry.slug);
+  }
+
+  return selected;
 }
 
 function formatUpdatedAt(value) {
@@ -442,6 +504,19 @@ const LIBRARY_START = "<!-- HIVE:LIBRARY:START -->";
 const LIBRARY_END = "<!-- HIVE:LIBRARY:END -->";
 const TOC_START = "<!-- HIVE:TOC:START -->";
 const TOC_END = "<!-- HIVE:TOC:END -->";
+
+async function ensureKnowledgeRelationColumns() {
+  const columns = await query("show columns from knowledge_items");
+  const names = new Set(columns.map((column) => column.Field));
+  const additions = [
+    ["related_json", "alter table knowledge_items add column related_json json null after tags_json"],
+    ["wikilinks_json", "alter table knowledge_items add column wikilinks_json json null after related_json"],
+    ["sources_json", "alter table knowledge_items add column sources_json json null after wikilinks_json"],
+  ];
+  for (const [name, sql] of additions) {
+    if (!names.has(name)) await execute(sql);
+  }
+}
 
 function libraryRailHtml(item, items) {
   return `${LIBRARY_START}
@@ -647,6 +722,7 @@ function renderPage(item, items) {
 }
 
 try {
+  await ensureKnowledgeRelationColumns();
   const rows = await query("select * from knowledge_items order by id");
   const knowledgeDir = resolve(WEB_ROOT, "knowledge");
   mkdirSync(knowledgeDir, { recursive: true });

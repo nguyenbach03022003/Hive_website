@@ -103,32 +103,27 @@ For synthesis-like markdown:
 5. Confirm the website sync/build path can import `type`, `name`, `status`, `tags`, `project`, `chip`, body, and source path.
 6. Decide whether the current graph node should be published, repaired, skipped, or blocked.
 7. Repair semantic issues before publishing: stale `related` references, unresolved wikilinks, invalid metadata arrays, missing title, missing derivable summary, and bodies too thin to be useful.
-8. If the source is valid but the parser/build pipeline cannot preserve or render its fields, use `read_file` or `search_repo` to inspect the relevant pipeline code, then patch the narrow pipeline code before publishing.
-9. If the node is valid, emit `sync_graph_node`; then author the complete `apps/website/knowledge/<slug>/index.html` with `write_file`. The server refreshes only the marked Library navigation and right-side TOC regions.
-   Use the exact slug/path returned by `sync_graph_node`; never derive the website slug from the source filename.
-10. Do not use `publish_graph_node` or `run_build_or_sync` for normal website pages. Those tools are legacy fallback only.
-11. Verify the generated page with `verify_page`.
+8. If the source needs presentation improvements, use source markdown only: add a concise highlight/callout, repair wording, or add a markdown table for comparable data.
+9. If the node is valid, emit `sync_graph_node`; the host syncs `knowledge_items` and runs `apps/website/build-pages.mjs`.
+   Use the exact generated page path returned by `sync_graph_node` for verification; never derive the website slug from the source filename.
+10. Verify the generated page with `verify_page`.
 
-### Agent-Authored Page
+### Generated Page Ownership
 
-When writing `apps/website/knowledge/<slug>/index.html`:
+Bee does not write `apps/website/knowledge/<slug>/index.html`.
 
-- Include a complete HTML document with `<!-- HIVE:BEE_PAGE -->`.
-- Bee owns the head, CSS, header, center layout, article, footer, scripts, highlights, tables, diagrams, and content-specific interactions.
-- Include exactly one `HIVE:LIBRARY:START/END` marker region and one `HIVE:TOC:START/END` marker region.
-- Put each marker pair directly at the page layout level. Never wrap a marker region in another `<aside>`; the server inserts the complete rail `<aside>`.
-- The server replaces only those two regions. Do not target `.wiki__left`, `.sidenav`, `.wiki__right`, or `.toc` in Bee CSS.
-- Add stable `id` attributes to every `h2` and `h3`; the server reads them for TOC links without editing Bee's center content.
-- Use `h2` and `h3` for sections. Bee assigns their IDs; the server only reads them to build the right-side TOC.
-- New page classes are allowed when their selectors are defined in page-local `<style>` or `/styles.css`.
-- Do not link to repository files under `workspace/`; use website routes where links are required.
+- `apps/website/build-pages.mjs` owns the HTML document, layout, navigation, TOC, shell, CSS classes, and generated page structure.
+- Bee owns source markdown quality and final approval.
+- Do not edit `apps/website/styles.css`, `apps/website/build-pages.mjs`, app shell files, or generated HTML for routine publishing.
+- Use markdown headings, callouts, tables, and wikilinks that the existing builder can render.
+- Do not link to repository files under `workspace/`; use website routes or wiki references where links are required.
 
-### Agent-Authored Page Quality
+### Source Quality
 
-Every generated knowledge page must be useful to read, not only valid HTML:
+Every approved source must build into a useful generated page:
 
-- Include at least one highlight/callout block for the main takeaway, risk, decision rule, or constraint.
-- Build a usable right-side table of contents with links to at least two main sections when the page has more than one section.
+- Include at least one markdown highlight/callout for the main takeaway, risk, decision rule, or constraint.
+- Use `h2` and `h3` markdown headings for sections so the builder can create a usable TOC.
 - Use a table when the source contains structured comparisons, states, stages, parameters, categories, triggers, conditions, pros/cons, or design dimensions.
 - Keep the page technical and work-focused. Do not use decorative marketing hero layouts.
 - Prefer compact section headings, dense lists, comparison grids, and tables over long undifferentiated prose.
@@ -139,7 +134,7 @@ Every generated knowledge page must be useful to read, not only valid HTML:
 - Preserve the existing structure and change only content that belongs to the request.
 - Keep encoding, line endings, and trailing newlines consistent with nearby files.
 - Do not add explanatory comments unless the surrounding code uses them for the same purpose.
-- Do not introduce a framework, package, dependency, CSS system, or markdown parser unless the user asks or the current pipeline cannot support the required content.
+- Do not introduce a framework, package, dependency, CSS system, or markdown parser unless the user explicitly asks for a pipeline change.
 - Do not wrap frontmatter in fenced code blocks. The harness can read fenced YAML for recovery, but generated canonical files should use plain `---` frontmatter.
 
 ## Phase 4 - Verify
@@ -150,7 +145,7 @@ After writing:
 2. Compare structure against a nearby source or generated file.
 3. Confirm required metadata is present.
 4. Confirm `tags` remain an array and include issue-specific tags from the synthesis.
-5. Run the available sync command when the environment allows it, then write the generated page.
+5. Run `sync_graph_node`; the host syncs data and runs `build-pages.mjs`.
 6. Verify the generated page exists, is readable, has a semantic title, has substantial body content, and preserves source metadata before marking a graph node `COMPLETE`.
 7. Report changed files, verification performed, and any remaining risk.
 

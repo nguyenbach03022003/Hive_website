@@ -268,6 +268,33 @@ async function markSourceResult(sourceId, status, error = "") {
   );
 }
 
+async function refreshSourceSnapshot(sourceId, snapshot) {
+  const modifiedAt = sqlDate(new Date(snapshot.details.mtimeMs));
+  await execute(
+    `update sources
+        set title = ?,
+            source_type = ?,
+            metadata_json = ?,
+            content = ?,
+            content_sha256 = ?,
+            file_size = ?,
+            file_mtime = ?,
+            updated_at = ?
+      where id = ?`,
+    [
+      snapshot.title,
+      snapshot.sourceType,
+      JSON.stringify(snapshot.metadata),
+      snapshot.content,
+      snapshot.hash,
+      snapshot.details.size,
+      modifiedAt,
+      sqlDate(),
+      sourceId,
+    ],
+  );
+}
+
 async function processSource(snapshot, caseRow) {
   const actor = caseRow?.owner_email || "bee-worker@hiveweb.local";
   await updateCase(caseRow?.id, { current_stage: "bee_running", last_error: "" });
@@ -294,6 +321,7 @@ async function processSource(snapshot, caseRow) {
     await createEvent(caseRow?.id, actor, "bee_agent", details);
     await createEvent(caseRow?.id, actor, "auto_publish", `Background publish completed: ${pagePath}`);
     await linkPublishedKnowledgeItem(sourceRecord);
+    await refreshSourceSnapshot(sourceRecord.id, await sourceSnapshot(snapshot.sourcePath));
     await markSourceResult(sourceRecord.id, "published");
     console.log(`[bee-worker] published ${snapshot.repoPath} -> ${pagePath}`);
   } catch (error) {

@@ -75,10 +75,9 @@ PLAN:
 Use this order to avoid dependency mistakes:
 
 1. Canonical content source under `workspace/wiki/synthesis/*.md`, when needed
-2. Data or index files that reference the content
-3. Parser, sync, or build files only when the current pipeline cannot read the content shape
-4. Config files only when required
-5. UI components only when the existing layout cannot represent the content
+2. Canonical publish content under `workspace/llm_wiki/projects/hive-web/wiki/`, when available
+3. Data/index sync through host tools
+4. Parser, sync, build, config, UI, or generated HTML files only when the user explicitly requests a pipeline change
 
 ### Synthesis Publishing Flow
 
@@ -88,8 +87,9 @@ For synthesis-like markdown:
 2. Normalize frontmatter to standard markdown delimiters.
 3. If the source is outside `workspace/wiki/synthesis/`, write a canonical copy to `workspace/wiki/synthesis/<date>-<slug>.md`.
 4. If the source is already inside `workspace/wiki/synthesis/`, update that file only when normalization or metadata repair is required.
-5. Confirm the website sync/build path can import `type`, `name`, `status`, `tags`, `project`, `chip`, body, and source path.
-6. Prefer the existing sync/build pipeline. Emit generated `apps/website/knowledge/<slug>/index.html` only when the host cannot execute the build path.
+5. Repair source markdown only when needed: stale links, metadata, missing summary, thin body, missing highlight, or missing markdown table.
+6. Emit `sync_graph_node`; the host syncs `knowledge_items` and runs `apps/website/build-pages.mjs`.
+7. Emit `verify_page` for the generated page. The node is complete only after Bee verifies it.
 
 ### Code And Content Rules
 
@@ -97,7 +97,7 @@ For synthesis-like markdown:
 - Preserve the existing structure and change only content that belongs to the request.
 - Keep encoding, line endings, and trailing newlines consistent with nearby files.
 - Do not add explanatory comments unless the surrounding code uses them for the same purpose.
-- Do not introduce a framework, package, dependency, CSS system, or markdown parser unless the user asks or the current pipeline cannot support the required content.
+- Do not edit website layout, generated HTML, CSS, JavaScript, or build pipeline files unless the user explicitly asks for a pipeline change.
 
 ## Phase 4 - Verify
 
