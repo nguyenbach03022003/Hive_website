@@ -3340,6 +3340,39 @@ def hive_stage_target_path(config: RunnerConfig, synthesis_path: Path) -> Path:
     return config.llm_wiki_project_root / "raw" / "sources" / synthesis_path.name
 
 
+def render_llm_wiki_raw_source(synthesis_path: Path, synthesis_content: str) -> str:
+    data, body = parse_synthesis_frontmatter(synthesis_content)
+    title = str(data.get("name") or first_heading(body, synthesis_path.stem))
+    source_path = format_repo_relative_or_absolute(synthesis_path)
+    trimmed_body = body.strip()
+    pr_summary_marker = "<!-- PR SUMMARY (FOR THE HIVE) -->"
+    if pr_summary_marker in trimmed_body:
+        trimmed_body = trimmed_body.split(pr_summary_marker, 1)[0].rstrip()
+    first_line = trimmed_body.splitlines()[0].strip() if trimmed_body else ""
+    if first_line.startswith("# "):
+        normalized_first = normalize_source_title(first_line[2:].strip())
+        normalized_title = normalize_source_title(title)
+        if normalized_first == normalized_title or normalized_first.endswith(f": {normalized_title}"):
+            trimmed_body = "\n".join(trimmed_body.splitlines()[1:]).lstrip()
+    lines = [
+        f"# {title}",
+        "",
+        f"> Imported from accepted Hive synthesis `{source_path}`.",
+    ]
+    tag_values = data.get("tags") if isinstance(data.get("tags"), list) else []
+    meta_bits = [f"Type: {str(data.get('type') or 'note')}"]
+    if data.get("project"):
+        meta_bits.append(f"Project: {str(data.get('project'))}")
+    if data.get("chip"):
+        meta_bits.append(f"Chip: {str(data.get('chip'))}")
+    if tag_values:
+        meta_bits.append("Tags: " + ", ".join(str(tag) for tag in tag_values))
+    lines.append("> " + " | ".join(meta_bits))
+    if trimmed_body:
+        lines.extend(["", trimmed_body])
+    return "\n".join(lines).strip() + "\n"
+
+
 def hive_report_path(config: RunnerConfig, synthesis_path: Path) -> Path:
     return config.reports_dir / f"hive_ingestion_{synthesis_path.name}"
 
@@ -3548,6 +3581,7 @@ def execute_hive_agent_tool_calls(
     config: RunnerConfig,
     synthesis_path: Path,
     synthesis_content: str,
+    stage_content: str,
     stage_target: Path,
     write_output: bool,
 ) -> tuple[bool, bool, bool, bool, list[str]]:
@@ -3569,7 +3603,7 @@ def execute_hive_agent_tool_calls(
                 diagnostics.append(message)
                 continue
             if write_output:
-                changed = save_text_if_changed(stage_target, synthesis_content)
+                changed = save_text_if_changed(stage_target, stage_content)
                 if changed:
                     print(f"-> Hive_Agent staged source: {stage_target}")
                 else:
@@ -3586,7 +3620,7 @@ def execute_hive_agent_tool_calls(
                 print(f"WARNING: {message}")
                 diagnostics.append(message)
                 continue
-            if target == stage_target.resolve() and content != synthesis_content:
+            if target == stage_target.resolve() and content != stage_content:
                 message = "Refused write_file to staged source because content did not exactly match the accepted note."
                 print(f"WARNING: {message}")
                 diagnostics.append(message)
@@ -3644,7 +3678,8 @@ def run_hive_agent(
     stage_target = hive_stage_target_path(config, synthesis_path).resolve()
     report_path = hive_report_path(config, synthesis_path).resolve()
     handoff_path = hive_handoff_path(config, synthesis_path).resolve()
-    stage_target_was_unchanged = read_file(stage_target) == synthesis_content
+    stage_content = render_llm_wiki_raw_source(synthesis_path, synthesis_content)
+    stage_target_was_unchanged = read_file(stage_target) == stage_content
     print(f"--- Running Hive_Agent on accepted synthesis: {synthesis_path} ---")
 
     user_message = (
@@ -3666,6 +3701,7 @@ def run_hive_agent(
         config=config,
         synthesis_path=synthesis_path,
         synthesis_content=synthesis_content,
+        stage_content=stage_content,
         stage_target=stage_target,
         write_output=write_output,
     )
@@ -3674,7 +3710,7 @@ def run_hive_agent(
     if not staged:
         diagnostics.append("Host guardrail staged the accepted source because Hive_Agent did not emit a valid copy_source_to_llm_wiki call.")
         if write_output:
-            changed = save_text_if_changed(stage_target, synthesis_content)
+            changed = save_text_if_changed(stage_target, stage_content)
             if changed:
                 print(f"-> Hive_Agent guardrail staged source: {stage_target}")
             else:
@@ -3687,7 +3723,7 @@ def run_hive_agent(
     rescan_called = "not-available"
     registration_confirmed = "pending"
     duplicate_stage_confirmed = False
-    if stage_target_was_unchanged and read_file(stage_target) == synthesis_content:
+    if stage_target_was_unchanged and read_file(stage_target) == stage_content:
         try:
             expected_page = expected_llm_wiki_source_page(config, synthesis_path)
             confirmed_page = (
@@ -3708,7 +3744,7 @@ def run_hive_agent(
 
     if not duplicate_stage_confirmed and (requested_rescan or staged):
         try:
-            if stage_target_was_unchanged and read_file(stage_target) == synthesis_content:
+            if stage_target_was_unchanged and read_file(stage_target) == stage_content:
                 if clear_llm_wiki_snapshot_entry(config, stage_target):
                     diagnostics.append(
                         "Cleared stale llm_wiki file snapshot for unchanged staged source before rescan because no generated page was confirmed."
