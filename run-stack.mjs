@@ -14,6 +14,7 @@ if (DAEMON) {
 }
 
 function start(name, command, args, options = {}) {
+  console.log("starting version 1.0.1")
   if (DAEMON && process.platform === "win32") {
     const outLog = resolve(REPORT_DIR, `${name}.daemon.out.log`);
     const errLog = resolve(REPORT_DIR, `${name}.daemon.err.log`);
