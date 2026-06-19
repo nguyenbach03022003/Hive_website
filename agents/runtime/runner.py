@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import datetime as dt
 import json
@@ -338,7 +340,7 @@ def infer_vendor_family(chip: str) -> tuple[str | None, str | None]:
 
 def current_time_snapshot(today: str | None = None) -> str:
     local_now = dt.datetime.now().astimezone()
-    utc_now = dt.datetime.now(dt.UTC)
+    utc_now = dt.datetime.now(dt.timezone.utc)
     date_value = today or local_now.strftime("%Y-%m-%d")
     return (
         f"- get_current_datetime:\n"
@@ -2856,7 +2858,7 @@ def sync_knowledge_item_to_db(item: dict[str, object]) -> str:
     related_json = json_array_value(item.get("related"))
     wikilinks_json = json_array_value(item.get("links"))
     sources_json = json_array_value(item.get("sources"))
-    updated_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    updated_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
     with connect_mysql() as connection:
         with connection.cursor() as cursor:
@@ -3396,7 +3398,7 @@ def build_hive_handoff_payload(
     source_path = format_repo_relative_or_absolute(synthesis_path)
     return {
         "version": 1,
-        "published_at": dt.datetime.now(dt.UTC).isoformat(),
+        "published_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "tracking_id": synthesis_path.stem,
         "source_path": source_path,
         "llm_wiki_target": format_repo_relative_or_absolute(llm_wiki_target),

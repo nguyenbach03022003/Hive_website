@@ -21,7 +21,7 @@ create table if not exists workflow_cases (
   title varchar(255) not null,
   owner_email varchar(255) not null,
   raw_filename varchar(255) not null,
-  raw_path varchar(1024) not null unique,
+  raw_path varchar(768) not null unique,
   draft_path varchar(1024) not null default '',
   question_path varchar(1024) not null default '',
   synthesis_path varchar(1024) not null default '',
@@ -54,7 +54,7 @@ create table if not exists workflow_events (
 create table if not exists sources (
   id bigint unsigned not null auto_increment primary key,
   workflow_case_id bigint unsigned null,
-  source_path varchar(1024) not null unique,
+  source_path varchar(768) not null unique,
   raw_source_path varchar(1024) not null default '',
   file_name varchar(255) not null,
   title varchar(255) not null default '',
@@ -90,7 +90,7 @@ create table if not exists knowledge_items (
   sources_json json null,
   summary text,
   body mediumtext not null,
-  source_path varchar(1024) not null unique,
+  source_path varchar(768) not null unique,
   updated_at datetime(3) not null,
   index idx_knowledge_items_updated_at (updated_at)
 );

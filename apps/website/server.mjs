@@ -9,10 +9,16 @@ const ROOT = resolve(__dirname, "..", "..");
 const WEB_ROOT = resolve(ROOT, "apps", "website");
 const WORKFLOW_SERVER_BASE = process.env.WORKFLOW_SERVER_BASE || "http://127.0.0.1:8014";
 const PORT = Number(process.env.PORT || 8000);
+const HOST = process.env.HOST || "127.0.0.1";
+
+function parseRequestUrl(request) {
+  const host = request.headers.host || `${HOST}:${PORT}`;
+  return new URL(request.url || "/", `http://${host}`);
+}
 
 async function proxyApiRequest(request, response, pathname) {
   const upstream = new URL(pathname, WORKFLOW_SERVER_BASE);
-  upstream.search = new URL(request.url, `http://${request.headers.host}`).search;
+  upstream.search = parseRequestUrl(request).search;
 
   const bodyChunks = [];
   for await (const chunk of request) bodyChunks.push(chunk);
@@ -62,8 +68,8 @@ async function serveStatic(response, pathname) {
 }
 
 async function handle(request, response) {
-  const url = new URL(request.url, `http://${request.headers.host}`);
   try {
+    const url = parseRequestUrl(request);
     if (url.pathname.startsWith("/api/")) {
       await proxyApiRequest(request, response, url.pathname);
       return;
@@ -76,7 +82,7 @@ async function handle(request, response) {
   }
 }
 
-createServer(handle).listen(PORT, "127.0.0.1", () => {
-  console.log(`Serving HIVE_WEB at http://127.0.0.1:${PORT}`);
+createServer(handle).listen(PORT, HOST, () => {
+  console.log(`Serving HIVE_WEB at http://${HOST}:${PORT}`);
   console.log(`Workflow proxy: ${WORKFLOW_SERVER_BASE}`);
 });

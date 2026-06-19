@@ -1635,7 +1635,11 @@ function logAgentChunk(agent, targetPath, streamName, chunk) {
 
 async function runAgent(agent, targetPath, args = []) {
   const baseArgs = ["trace_agent.py", agent, String(targetPath), "--mode", "live", "--trace-dir", String(TRACE_DIR), ...args];
-  const executables = process.platform === "win32" ? ["py", "python"] : ["python3", "python"];
+  const executables = process.env.PYTHON_EXECUTABLE
+    ? [process.env.PYTHON_EXECUTABLE]
+    : process.platform === "win32"
+      ? ["py", "python"]
+      : ["python3.9", "python3", "python"];
   let lastError = null;
   for (const executable of executables) {
     try {

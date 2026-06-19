@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 const ROOT = import.meta.dirname;
 const WORKFLOW_PORT = process.env.WORKFLOW_PORT || "8014";
 const WEB_PORT = process.env.WEB_PORT || "8000";
+const WEB_HOST = process.env.WEB_HOST || "0.0.0.0";
 const DAEMON = process.argv.includes("--daemon");
 const REPORT_DIR = resolve(ROOT, "workspace", "report");
 
@@ -93,7 +94,7 @@ const beeWorker = start("bee-worker", nodeCmd, [resolve(ROOT, "apps", "workflow"
   windowTitle: "HIVE Bee Agent Logs",
 });
 const website = start("website", nodeCmd, [resolve(ROOT, "apps", "website", "server.mjs")], {
-  env: { PORT: WEB_PORT, WORKFLOW_SERVER_BASE: `http://127.0.0.1:${WORKFLOW_PORT}` },
+  env: { PORT: WEB_PORT, HOST: WEB_HOST, WORKFLOW_SERVER_BASE: `http://127.0.0.1:${WORKFLOW_PORT}` },
 });
 
 if (DAEMON) {
@@ -104,7 +105,7 @@ if (DAEMON) {
         startedAt: new Date().toISOString(),
         workflow: { pid: workflow.pid, port: WORKFLOW_PORT },
         beeWorker: { pid: beeWorker.pid },
-        website: { pid: website.pid, port: WEB_PORT },
+        website: { pid: website.pid, host: WEB_HOST, port: WEB_PORT },
       },
       null,
       2,

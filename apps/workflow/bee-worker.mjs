@@ -169,7 +169,11 @@ async function linkPublishedKnowledgeItem(sourceRecord) {
 
 async function runBeeAgent(sourcePath) {
   const args = ["trace_agent.py", "bee_agent", sourcePath, "--mode", "live", "--trace-dir", TRACE_DIR];
-  const executables = process.platform === "win32" ? ["py", "python"] : ["python3", "python"];
+  const executables = process.env.PYTHON_EXECUTABLE
+    ? [process.env.PYTHON_EXECUTABLE]
+    : process.platform === "win32"
+      ? ["py", "python"]
+      : ["python3.9", "python3", "python"];
   let lastError;
   for (const executable of executables) {
     try {

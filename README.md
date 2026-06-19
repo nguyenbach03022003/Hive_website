@@ -240,3 +240,28 @@ py -m pip install -r agents\runtime\requirements.txt
 If live model calls fail, confirm `DEEPSEEK_API_KEY` is present in `.env`.
 
 If `llm_wiki` readiness checks fail, confirm the local runtime is running, the `hive-web` project is registered, and `LLM_WIKI_API_BASE` points to the correct local API.
+
+### `llm_wiki` on terminal-only machines
+
+`llm_wiki` is a Tauri desktop app, so a normal source checkout expects a GUI session. On a server that only has terminal access, run the AppImage inside Docker with a virtual display (`xvfb`) and expose only its local API. This repository has used a container named `llm-wiki-api` for that purpose.
+
+Check whether the runtime is already running:
+
+```powershell
+docker ps --filter name=llm-wiki-api
+docker logs llm-wiki-api
+```
+
+The expected log line is:
+
+```text
+[API Server] Listening on http://127.0.0.1:19828/api/v1
+```
+
+Verify the API from the terminal:
+
+```powershell
+curl http://127.0.0.1:19828/api/v1/health
+```
+
+If the container is not running, start the Docker image that wraps the `llm_wiki` AppImage under `xvfb`, with host networking and persistent app data mounted. Keep `LLM_WIKI_API_BASE=http://127.0.0.1:19828/api/v1` in `.env`.
