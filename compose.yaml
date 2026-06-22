@@ -1,0 +1,100 @@
+name: hive-web
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: postgres
+    volumes:
+      - ./workspace/postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    networks: [backend]
+
+  postgres-backup:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${DB_PASSWORD:-postgres}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-21600}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - ./workspace/backups/postgres:/backups
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        mkdir -p /backups
+        while true; do
+          stamp=$$(date -u +%Y%m%d-%H%M%S)
+          tmp="/backups/postgres-$${stamp}.sql.tmp"
+          final="/backups/postgres-$${stamp}.sql"
+          echo "[postgres-backup] writing $${final}"
+          pg_dumpall -h postgres -U postgres > "$${tmp}"
+          mv "$${tmp}" "$${final}"
+          find /backups -name 'postgres-*.sql' -type f -mtime "+$${BACKUP_RETENTION_DAYS}" -delete
+          sleep "$${BACKUP_INTERVAL_SECONDS}"
+        done
+    networks: [backend]
+
+  hive-web:
+    build:
+      context: .
+      args:
+        LLM_WIKI_VERSION: "0.4.25"
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      SUPABASE_MODE: standalone
+      SUPABASE_DB_URL: postgresql://postgres:${DB_PASSWORD:-postgres}@postgres:5432/postgres
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_NAME: postgres
+      HOST: 0.0.0.0
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "8000"
+      WORKFLOW_PORT: "8014"
+      WORKFLOW_SERVER_BASE: http://127.0.0.1:8014
+      BEE_WORKER_ENABLED: "true"
+      LLM_WIKI_API_BASE: http://127.0.0.1:19828/api/v1
+      LLM_WIKI_EXECUTABLE: /opt/llm-wiki/AppRun
+      LLM_WIKI_MANAGED: "false"
+      LLM_WIKI_REQUIRED: "false"
+      LLM_WIKI_STARTUP_TIMEOUT_MS: "60000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-8000}:8000"
+    volumes:
+      - ./workspace:/app/workspace
+      - llm_wiki_state:/home/node/.local/share/com.llmwiki.app
+      - website_knowledge:/app/apps/website/knowledge
+    shm_size: 512mb
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 90s
+    networks: [backend]
+
+volumes:
+  llm_wiki_state:
+  website_knowledge:
+
+networks:
+  backend:
+    internal: false

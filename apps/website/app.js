@@ -17,7 +17,7 @@ const fallbackItems = [
     tags: ["bug", "stm32h7", "dma", "cache", "AP-004"],
     source_path: "workspace/wiki/synthesis/2026-05-22-spi-dma-cache-misalignment-demo.md",
     summary: "SPI DMA TX can send stale data when Cortex-M7 D-Cache cleaning does not cover full 32-byte cache lines.",
-    body: "Run the local server to read this note from MySQL knowledge_items. The static fallback keeps the interface usable when opened directly.",
+    body: "Run the local server to read this note from Supabase knowledge_items. The static fallback keeps the interface usable when opened directly.",
   },
   {
     id: 2,
@@ -30,7 +30,7 @@ const fallbackItems = [
     tags: ["adr", "stm32f4", "ota", "diagnostics", "rollback"],
     source_path: "workspace/wiki/synthesis/2026-05-28-stm32f4-feature-rollout.md",
     summary: "Runtime diagnostics and OTA rollback metadata need atomic writes to avoid bootloader/application mismatch failures.",
-    body: "Run the local server to read this note from MySQL knowledge_items. The static fallback keeps the interface usable when opened directly.",
+    body: "Run the local server to read this note from Supabase knowledge_items. The static fallback keeps the interface usable when opened directly.",
   },
 ];
 

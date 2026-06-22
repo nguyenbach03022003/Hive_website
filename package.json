@@ -4,18 +4,25 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "setup:mysql": "node ops/setup-mysql.mjs",
+    "setup:supabase": "node ops/setup-supabase.mjs",
     "start": "node run-stack.mjs",
+    "docker:setup": "node ops/docker-setup.mjs",
+    "docker:up": "docker compose up --build -d",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f hive-web",
+    "docker:config": "docker compose config --quiet",
+    "test:llm-wiki": "node --test apps/llm-wiki/manager.test.mjs",
     "start:workflow": "node apps/workflow/server.mjs",
     "start:bee-worker": "node apps/workflow/bee-worker.mjs",
     "start:website": "node apps/website/server.mjs",
     "build:pages": "node apps/website/build-pages.mjs"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.87.0",
     "busboy": "^1.6.0",
     "dotenv": "^16.6.1",
     "mammoth": "^1.12.0",
-    "mysql2": "^3.15.3",
-    "pdf-parse": "^2.4.5"
+    "pdf-parse": "^2.4.5",
+    "pg": "^8.16.3"
   }
 }

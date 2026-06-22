@@ -18,7 +18,7 @@ paths:
   website_build: "apps/website/build-pages.mjs"
   knowledge_pages_root: "apps/website/knowledge"
   knowledge_page_pattern: "apps/website/knowledge/<slug>/index.html"
-  database_file: "mysql://DB_HOST:DB_PORT/DB_NAME#knowledge_items"
+  database_file: "supabase://SUPABASE_URL#knowledge_items"
   style_search_roots:
     - "apps/website"
     - "workspace/wiki/synthesis"

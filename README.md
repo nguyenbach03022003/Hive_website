@@ -1,6 +1,6 @@
 # HIVE_WEB
 
-HIVE_WEB is a local knowledge website and workflow workspace for turning raw notes or uploaded documents into reviewed knowledge pages. It combines a static-facing website, a workflow API, MySQL state, and local agent harnesses for Doc_Agent, PR_Agent, Hive_Agent, and Bee_Agent.
+HIVE_WEB is a local knowledge website and workflow workspace for turning raw notes or uploaded documents into reviewed knowledge pages. It combines a static-facing website, a workflow API, Supabase state, and local agent harnesses for Doc_Agent, PR_Agent, Hive_Agent, and Bee_Agent.
 
 ## What It Runs
 
@@ -9,17 +9,19 @@ HIVE_WEB is a local knowledge website and workflow workspace for turning raw not
 - Login UI at `/login.html`
 - Ask Agent UI at `/ask-agent.html`
 - Workflow API and website API proxy
-- MySQL-backed users, sessions, workflow cases, events, chat history, and knowledge items
+- Supabase-backed auth, workflow cases, events, chat history, storage, and knowledge items
 - Agent runtime in `agents/runtime`
 - Generated artifacts under `workspace/`
 
 ## Requirements
 
 - Node.js 22+
-- MySQL 8+
+- Docker Desktop or Docker Engine with Compose (recommended)
+- Node.js 22+ for native execution
+- Postgres 17+ for native execution
 - Python 3.11+ for live agent execution
 - Optional: DeepSeek API key for live model calls
-- Optional: local `llm_wiki` runtime for automatic wiki ingestion
+- A local `llm_wiki` install is only required for non-Docker execution
 
 ## Setup
 
@@ -35,10 +37,10 @@ Install Node dependencies:
 npm install
 ```
 
-Create or update the MySQL schema:
+Create or update the Supabase/Postgres schema and seed local auth users:
 
 ```powershell
-npm run setup:mysql
+npm run setup:supabase
 ```
 
 Install Python dependencies for the agent runtime:
@@ -54,11 +56,18 @@ If you use a virtual environment, activate it first, then run the same install c
 The main configuration lives in `.env`.
 
 ```env
+SUPABASE_MODE=standalone
+SUPABASE_URL=http://127.0.0.1:54321
+SUPABASE_ANON_KEY=
+SUPABASE_SERVICE_ROLE_KEY=
+SUPABASE_DB_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres
+SUPABASE_STORAGE_BUCKET=hive-web
+
 DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_USER=root
-DB_PASSWORD=your_mysql_password
-DB_NAME=hive_web
+DB_PORT=5432
+DB_USER=postgres
+DB_PASSWORD=postgres
+DB_NAME=postgres
 DB_POOL_SIZE=10
 
 WEB_PORT=8000
@@ -81,6 +90,9 @@ CLAUDE_CLI_COMMAND=claude
 CLAUDE_CLI_MODEL=
 CLI_TIMEOUT_MS=300000
 STARTUP_PROBE_TIMEOUT_MS=15000
+BEE_WORKER_ENABLED=false
+BACKUP_INTERVAL_SECONDS=86400
+BACKUP_RETENTION_DAYS=14
 
 LLM_WIKI_API_BASE=http://127.0.0.1:19828/api/v1
 LLM_WIKI_API_TOKEN=mindhive-local-token
@@ -94,9 +106,85 @@ Set `AI_PROVIDER` to `deepseek`, `codex_cli`, or `claude_cli` to choose the defa
 
 When using `codex_cli` or `claude_cli`, install and authenticate that CLI on the server machine first. `CODEX_CLI_MODEL` and `CLAUDE_CLI_MODEL` are optional overrides; if left blank the CLI default model is used. `CODEX_CLI_REASONING_EFFORT` is passed explicitly to `codex exec` as `reasoning.effort`.
 
+`SUPABASE_MODE=standalone` is the default Docker mode. It uses the internal Postgres service, local session auth, and local upload storage. `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` are only needed when switching back to a real Supabase API stack.
+
+`BEE_WORKER_ENABLED=false` keeps Docker startup quiet and prevents automatic Bee_Agent runs from processing existing staged sources. Set it to `true` only after `DEEPSEEK_API_KEY` is valid and you want background publishing enabled.
+
 `LLM_WIKI_API_BASE` and `LLM_WIKI_API_TOKEN` are only needed when using the local `llm_wiki` integration. File-only staging still writes artifacts to the repo.
 
 ## Run
+
+### Docker (recommended)
+
+The optimized setup runs HIVE_WEB, Bee worker, and an internal Postgres database. In Docker, `SUPABASE_MODE=standalone` uses local session auth and local upload storage so the stack does not require a separate Supabase CLI project.
+
+Start the full Docker stack:
+
+```powershell
+docker compose up --build -d
+```
+
+This starts:
+
+- `hive-web`: website, workflow API, and optional Bee worker
+- `postgres`: internal Postgres database
+- `postgres-backup`: scheduled database backups
+
+Open `http://127.0.0.1:8000`.
+
+Common commands:
+
+```powershell
+docker compose ps
+docker compose logs -f hive-web
+docker compose logs -f postgres-backup
+docker compose down
+```
+
+If PowerShell blocks `npm.ps1`, use `npm.cmd` for package scripts:
+
+```powershell
+npm.cmd run docker:setup
+```
+
+### Docker Data and Backups
+
+Postgres data is stored directly in the project folder:
+
+```text
+workspace/postgres-data/
+```
+
+Database backups are written by the `postgres-backup` container:
+
+```text
+workspace/backups/postgres/postgres-YYYYMMDD-HHMMSS.sql
+```
+
+By default, backup runs once when `postgres-backup` starts and then every 24 hours:
+
+```env
+BACKUP_INTERVAL_SECONDS=86400
+BACKUP_RETENTION_DAYS=14
+```
+
+Deleting Docker containers does not delete the database as long as `workspace/postgres-data/` remains. Do not delete that folder unless you intentionally want to reset the database.
+
+### Updating Docker
+
+After code or config changes:
+
+```powershell
+docker compose up --build -d
+```
+
+For a simple restart without rebuild:
+
+```powershell
+docker compose restart hive-web
+```
+
+### Native
 
 Start the full stack:
 
@@ -215,7 +303,7 @@ py trace_agent.py --watch
 - `apps/website/`: website pages, client JavaScript, static server, generated knowledge pages
 - `apps/workflow/`: workflow API, auth, uploads, case orchestration, agent calls, Bee publish flow
 - `agents/`: agent specs, prompts, templates, and runtime
-- `shared/`: shared Node helpers, including MySQL access
+- `shared/`: shared Node helpers, including Supabase/Postgres access
 - `ops/`: database schema and setup scripts
 - `workspace/raw/`: raw imported notes
 - `workspace/uploads/`: uploaded source files
@@ -225,10 +313,17 @@ py trace_agent.py --watch
 
 ## Troubleshooting
 
-If MySQL connection fails, check `.env`, confirm MySQL is running, and rerun:
+If Postgres setup fails in Docker, inspect:
 
 ```powershell
-npm run setup:mysql
+docker compose logs -f postgres
+docker compose logs -f hive-web
+```
+
+For native mode, confirm Postgres is running and rerun:
+
+```powershell
+npm run setup:supabase
 ```
 
 If live agents fail with missing Python packages, install runtime dependencies for the Python executable used by the workflow server:
@@ -241,27 +336,14 @@ If live model calls fail, confirm `DEEPSEEK_API_KEY` is present in `.env`.
 
 If `llm_wiki` readiness checks fail, confirm the local runtime is running, the `hive-web` project is registered, and `LLM_WIKI_API_BASE` points to the correct local API.
 
-### `llm_wiki` on terminal-only machines
+### Docker startup
 
-`llm_wiki` is a Tauri desktop app, so a normal source checkout expects a GUI session. On a server that only has terminal access, run the AppImage inside Docker with a virtual display (`xvfb`) and expose only its local API. This repository has used a container named `llm-wiki-api` for that purpose.
-
-Check whether the runtime is already running:
+If Docker startup fails, inspect:
 
 ```powershell
-docker ps --filter name=llm-wiki-api
-docker logs llm-wiki-api
+docker compose ps
+docker compose logs -f hive-web
+docker compose logs -f postgres
 ```
 
-The expected log line is:
-
-```text
-[API Server] Listening on http://127.0.0.1:19828/api/v1
-```
-
-Verify the API from the terminal:
-
-```powershell
-curl http://127.0.0.1:19828/api/v1/health
-```
-
-If the container is not running, start the Docker image that wraps the `llm_wiki` AppImage under `xvfb`, with host networking and persistent app data mounted. Keep `LLM_WIKI_API_BASE=http://127.0.0.1:19828/api/v1` in `.env`.
+The Docker profile runs with `LLM_WIKI_MANAGED=false` by default so the web app can start without a separate LLM Wiki runtime.

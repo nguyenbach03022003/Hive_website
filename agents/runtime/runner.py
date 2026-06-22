@@ -236,26 +236,32 @@ def llm_wiki_project_id() -> str:
     return str(project_root).replace("\\", "/")
 
 
-def mysql_connection_config() -> dict[str, object]:
+def postgres_connection_config() -> dict[str, object]:
+    database_url = os.environ.get("SUPABASE_DB_URL") or os.environ.get("DATABASE_URL")
+    if database_url:
+        return {"conninfo": database_url}
     return {
         "host": os.environ.get("DB_HOST", "127.0.0.1"),
-        "port": int(os.environ.get("DB_PORT", "3306")),
-        "user": os.environ.get("DB_USER", "root"),
-        "password": os.environ.get("DB_PASSWORD", ""),
-        "database": os.environ.get("DB_NAME", "hive_web"),
+        "port": int(os.environ.get("DB_PORT", "54322")),
+        "user": os.environ.get("DB_USER", "postgres"),
+        "password": os.environ.get("DB_PASSWORD", "postgres"),
+        "dbname": os.environ.get("DB_NAME", "postgres"),
     }
 
 
-def connect_mysql():
+def connect_postgres():
     try:
-        import mysql.connector
+        import psycopg
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError(
-            "Missing dependency 'mysql-connector-python'. "
+            "Missing dependency 'psycopg'. "
             "Install agents/runtime/requirements.txt or run "
-            "`.venv\\Scripts\\python.exe -m pip install mysql-connector-python`."
+            "`.venv\\Scripts\\python.exe -m pip install \"psycopg[binary]\"`."
         ) from exc
-    return mysql.connector.connect(**mysql_connection_config())
+    config = postgres_connection_config()
+    if "conninfo" in config:
+        return psycopg.connect(config["conninfo"])
+    return psycopg.connect(**config)
 
 
 def call_llm_wiki_api(path: str, *, method: str = "GET", payload: dict[str, object] | None = None, timeout: float = 5.0) -> dict[str, object]:
@@ -986,7 +992,7 @@ def build_coding_system_prompt(config: RunnerConfig, tool_outputs: str = "") -> 
     - Input is a PR_Agent-accepted synthesis note, but website publishing should prefer the corresponding page already ingested under workspace/llm_wiki/projects/hive-web/wiki when available.
     - Add the accepted note to the existing HIVE_WEB website through the current llm_wiki-backed publish flow.
     - Use apps/website/ as the style source; do not create a separate visual style.
-    - Prefer the existing llm_wiki page -> MySQL knowledge_items -> apps/website/knowledge pipeline over publishing the raw synthesis body.
+    - Prefer the existing llm_wiki page -> Supabase knowledge_items -> apps/website/knowledge pipeline over publishing the raw synthesis body.
     - Preserve live wiki connections: publish the selected llm_wiki page together with direct frontmatter related pages and direct body [[wikilinks]] when those pages already exist in llm_wiki; do not expand related-of-related pages.
     - Bee repairs source markdown only. The host syncs `knowledge_items` and runs `apps/website/build-pages.mjs` to produce HTML in the existing format.
     - Do not write generated HTML, website layout, CSS, website app code, or build pipeline files unless the user explicitly asks for a pipeline change.
@@ -2836,17 +2842,7 @@ def first_summary(body: str) -> str:
 
 
 def ensure_knowledge_item_relation_columns(cursor: object) -> None:
-    cursor.execute("show columns from knowledge_items")
-    columns = {str(row[0]) for row in cursor.fetchall()}
-    additions = [
-        ("related_json", "alter table knowledge_items add column related_json json null after tags_json"),
-        ("wikilinks_json", "alter table knowledge_items add column wikilinks_json json null after related_json"),
-        ("sources_json", "alter table knowledge_items add column sources_json json null after wikilinks_json"),
-    ]
-    for name, sql in additions:
-        if name not in columns:
-            cursor.execute(sql)
-            columns.add(name)
+    return None
 
 
 def sync_knowledge_item_to_db(item: dict[str, object]) -> str:
@@ -2858,31 +2854,30 @@ def sync_knowledge_item_to_db(item: dict[str, object]) -> str:
     related_json = json_array_value(item.get("related"))
     wikilinks_json = json_array_value(item.get("links"))
     sources_json = json_array_value(item.get("sources"))
-    updated_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    updated_at = dt.datetime.now(dt.timezone.utc)
 
-    with connect_mysql() as connection:
+    with connect_postgres() as connection:
         with connection.cursor() as cursor:
             ensure_knowledge_item_relation_columns(cursor)
             cursor.execute(
                 """
                 insert into knowledge_items
                   (slug, title, type, project, chip, status, tags_json, related_json, wikilinks_json, sources_json, summary, body, source_path, updated_at)
-                values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                on duplicate key update
-                  slug = values(slug),
-                  title = values(title),
-                  type = values(type),
-                  project = values(project),
-                  chip = values(chip),
-                  status = values(status),
-                  tags_json = values(tags_json),
-                  related_json = values(related_json),
-                  wikilinks_json = values(wikilinks_json),
-                  sources_json = values(sources_json),
-                  summary = values(summary),
-                  body = values(body),
-                  source_path = values(source_path),
-                  updated_at = values(updated_at)
+                values (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
+                on conflict (slug) do update set
+                  title = excluded.title,
+                  type = excluded.type,
+                  project = excluded.project,
+                  chip = excluded.chip,
+                  status = excluded.status,
+                  tags_json = excluded.tags_json,
+                  related_json = excluded.related_json,
+                  wikilinks_json = excluded.wikilinks_json,
+                  sources_json = excluded.sources_json,
+                  summary = excluded.summary,
+                  body = excluded.body,
+                  source_path = excluded.source_path,
+                  updated_at = excluded.updated_at
                 """,
                 (
                     slug,

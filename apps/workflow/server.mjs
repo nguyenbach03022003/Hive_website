@@ -8,7 +8,8 @@ import { resolve, relative, dirname, basename } from "node:path";
 import Busboy from "busboy";
 import mammoth from "mammoth";
 import { PDFParse } from "pdf-parse";
-import { ensureDatabaseExists, execute, one, query, runSqlFile } from "../../shared/mysql.mjs";
+import { execute, getSupabaseAnonClient, getSupabaseServiceClient, isStandaloneMode, one, query, runSqlFile, ensureStorageBucket } from "../../shared/supabase.mjs";
+import { seedAuthUsers } from "../../ops/supabase-users.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const RAW_DIR = resolve(ROOT, "workspace", "raw");
@@ -21,7 +22,7 @@ const TRACE_DIR = resolve(REPORT_DIR, "agent_traces");
 const TEST_AGENT_DIR = resolve(ROOT, "agents", "runtime");
 const ASK_AGENT_DIR = resolve(ROOT, "agents", "Ask_Agent");
 const BUILD_SCRIPT = resolve(ROOT, "apps", "website", "build-pages.mjs");
-const SCHEMA_PATH = resolve(ROOT, "ops", "schema.sql");
+const SCHEMA_PATH = resolve(ROOT, "ops", "schema-supabase.sql");
 const LLM_WIKI_PROJECT_ROOT = resolve(ROOT, "workspace", "llm_wiki", "projects", "hive-web");
 const LLM_WIKI_INGEST_DIR = resolve(LLM_WIKI_PROJECT_ROOT, "raw", "sources", "hive-web");
 const LLM_WIKI_API_BASE = process.env.LLM_WIKI_API_BASE || "http://127.0.0.1:19828/api/v1";
@@ -37,9 +38,12 @@ const CLAUDE_CLI_COMMAND = process.env.CLAUDE_CLI_COMMAND || "claude";
 const CLAUDE_CLI_MODEL = process.env.CLAUDE_CLI_MODEL || "";
 const CLI_TIMEOUT_MS = Math.max(1_000, Number(process.env.CLI_TIMEOUT_MS || 300_000));
 const STARTUP_PROBE_TIMEOUT_MS = Math.max(1_000, Number(process.env.STARTUP_PROBE_TIMEOUT_MS || 15_000));
-const PORT = Number(process.env.PORT || 8014);
-const SESSION_COOKIE = "hive_web_session";
+const PORT = Number(process.env.WORKFLOW_PORT || process.env.PORT || 8014);
+const ACCESS_COOKIE = "hive_web_access";
+const REFRESH_COOKIE = "hive_web_refresh";
+const LOCAL_SESSION_COOKIE = "hive_web_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SUPABASE_STORAGE_BUCKET = process.env.SUPABASE_STORAGE_BUCKET || "hive-web";
 const LLM_WIKI_PUBLISH_TIMEOUT_MS = Math.max(60_000, Number(process.env.LLM_WIKI_PUBLISH_TIMEOUT_MS || 30 * 60 * 1000));
 const LLM_WIKI_PUBLISH_POLL_MS = Math.max(500, Number(process.env.LLM_WIKI_PUBLISH_POLL_MS || 5_000));
 const LLM_WIKI_SETTLE_WINDOW_MS = Math.max(5_000, Number(process.env.LLM_WIKI_SETTLE_WINDOW_MS || 60_000));
@@ -307,13 +311,12 @@ function parseCookies(request) {
   return cookies;
 }
 
-function hashPassword(password, salt) {
-  return scryptSync(password, salt, 64).toString("hex");
+function roleRank(role) {
+  return { operator: 1, senior: 2, admin: 3 }[role] || 0;
 }
 
-function makePasswordRecord(password) {
-  const salt = randomBytes(16).toString("hex");
-  return `${salt}:${hashPassword(password, salt)}`;
+function hashPassword(password, salt) {
+  return scryptSync(password, salt, 64).toString("hex");
 }
 
 function verifyPassword(password, record) {
@@ -321,10 +324,6 @@ function verifyPassword(password, record) {
   if (!salt || !expected) return false;
   const actual = hashPassword(password, salt);
   return timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"));
-}
-
-function roleRank(role) {
-  return { operator: 1, senior: 2, admin: 3 }[role] || 0;
 }
 
 function sqlDate(value = nowIso()) {
@@ -335,56 +334,59 @@ function makeTraceRunId(agent) {
   return `${nowIso().replace(/[-:.]/g, "").slice(0, 15)}_${agent}_${randomBytes(4).toString("hex")}`;
 }
 
-async function seedUsers() {
-  const users = [
-    ["operator@hiveweb.local", "Workflow Operator", "operator", "operator123"],
-    ["senior@hiveweb.local", "Senior Reviewer", "senior", "senior123"],
-    ["admin@hiveweb.local", "Admin Operator", "admin", "admin123"],
-  ];
-  for (const [email, displayName, role, password] of users) {
-    await execute(
-      `insert into users (email, display_name, role, password_hash, created_at)
-       values (?, ?, ?, ?, ?)
-       on duplicate key update
-         display_name = values(display_name),
-         role = values(role),
-         password_hash = values(password_hash)`,
-      [email, displayName, role, makePasswordRecord(password), sqlDate()],
-    );
-  }
-}
-
 async function initDb() {
-  await ensureDatabaseExists();
   await runSqlFile(SCHEMA_PATH);
-  await seedUsers();
-  await cleanupExpiredSessions();
+  await seedAuthUsers();
+  await ensureStorageBucket(SUPABASE_STORAGE_BUCKET);
 }
 
-async function cleanupExpiredSessions() {
-  await execute("delete from sessions where expires_at <= ?", [sqlDate()]);
+function cookieOptions(expiresAt) {
+  const secure = process.env.COOKIE_SECURE === "true" ? "; Secure" : "";
+  return `Path=/; HttpOnly; SameSite=Lax${secure}; Expires=${new Date(expiresAt).toUTCString()}`;
 }
 
-function setSessionCookie(response, token, expiresAt) {
-  response.setHeader("Set-Cookie", `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Expires=${new Date(expiresAt).toUTCString()}`);
+function setAuthCookies(response, session) {
+  const expiresAt = new Date((session.expires_at || Math.floor(Date.now() / 1000) + session.expires_in) * 1000);
+  response.setHeader("Set-Cookie", [
+    `${ACCESS_COOKIE}=${encodeURIComponent(session.access_token)}; ${cookieOptions(expiresAt)}`,
+    `${REFRESH_COOKIE}=${encodeURIComponent(session.refresh_token)}; ${cookieOptions(expiresAt)}`,
+  ]);
 }
 
-function clearSessionCookie(response) {
-  response.setHeader("Set-Cookie", `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Expires=${new Date(0).toUTCString()}`);
+function clearAuthCookies(response) {
+  const expired = new Date(0).toUTCString();
+  response.setHeader("Set-Cookie", [
+    `${ACCESS_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Expires=${expired}`,
+    `${REFRESH_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Expires=${expired}`,
+    `${LOCAL_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Expires=${expired}`,
+  ]);
 }
 
 async function getSessionUser(request) {
-  await cleanupExpiredSessions();
-  const token = parseCookies(request)[SESSION_COOKIE];
+  if (isStandaloneMode()) {
+    await execute("delete from sessions where expires_at <= ?", [new Date().toISOString()]);
+    const token = parseCookies(request)[LOCAL_SESSION_COOKIE];
+    if (!token) return null;
+    return await one(
+      `select profiles.id, profiles.email, profiles.display_name, profiles.role
+       from sessions
+       join profiles on profiles.id = sessions.user_id
+       where sessions.token = ? and sessions.expires_at > ?`,
+      [token, new Date().toISOString()],
+    );
+  }
+
+  const token = parseCookies(request)[ACCESS_COOKIE];
   if (!token) return null;
-  const row = await one(
-    `select users.id, users.email, users.display_name, users.role
-     from sessions
-     join users on users.id = sessions.user_id
-     where sessions.token = ? and sessions.expires_at > ?`,
-    [token, sqlDate()],
-  );
-  return row || null;
+  const { data, error } = await getSupabaseServiceClient().auth.getUser(token);
+  if (error || !data?.user?.id) return null;
+  const profile = await one("select id, email, display_name, role from profiles where id = ?", [data.user.id]);
+  return profile || {
+    id: data.user.id,
+    email: data.user.email || "",
+    display_name: data.user.user_metadata?.display_name || "",
+    role: data.user.user_metadata?.role || "operator",
+  };
 }
 
 async function requireUser(request) {
@@ -458,7 +460,7 @@ async function createChatSession(userId, title = "") {
   const now = sqlDate();
   const trimmedTitle = String(title || "").trim().slice(0, 255);
   const result = await execute(
-    "insert into chat_sessions (user_id, title, created_at, updated_at) values (?, ?, ?, ?)",
+    "insert into chat_sessions (user_id, title, created_at, updated_at) values (?, ?, ?, ?) returning id",
     [userId, trimmedTitle, now, now],
   );
   const row = await one("select * from chat_sessions where id = ?", [result.insertId]);
@@ -489,8 +491,8 @@ async function appendChatMessage(sessionId, role, content, options = {}) {
   const now = sqlDate();
   await execute(
     `insert into chat_messages
-       (session_id, role, content, sources_json, model, retrieval_mode, created_at)
-     values (?, ?, ?, ?, ?, ?, ?)`,
+     (session_id, role, content, sources_json, model, retrieval_mode, created_at)
+     values (?, ?, ?, ?::jsonb, ?, ?, ?)`,
     [
       sessionId,
       role,
@@ -661,18 +663,7 @@ function isPublishQueueBusy() {
   return activePublishCaseId !== null || publishQueue.length > 0;
 }
 
-async function ensureKnowledgeItemsTable() {
-  const columns = await query("show columns from knowledge_items");
-  const names = new Set(columns.map((column) => column.Field));
-  const additions = [
-    ["related_json", "alter table knowledge_items add column related_json json null after tags_json"],
-    ["wikilinks_json", "alter table knowledge_items add column wikilinks_json json null after related_json"],
-    ["sources_json", "alter table knowledge_items add column sources_json json null after wikilinks_json"],
-  ];
-  for (const [name, sql] of additions) {
-    if (!names.has(name)) await execute(sql);
-  }
-}
+async function ensureKnowledgeItemsTable() {}
 
 function buildBeePublishPayload({ sourcePath, llmWikiTarget, mode, status, verification, content }) {
   const { data, body } = parseFrontmatter(content);
@@ -713,23 +704,22 @@ async function writeKnowledgeItemFromBeePayload(payload) {
   }
   await execute(
     `insert into knowledge_items
-       (slug, title, type, project, chip, status, tags_json, related_json, wikilinks_json, sources_json, summary, body, source_path, updated_at)
-     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     on duplicate key update
-       slug = values(slug),
-       title = values(title),
-       type = values(type),
-       project = values(project),
-       chip = values(chip),
-       status = values(status),
-       tags_json = values(tags_json),
-       related_json = values(related_json),
-       wikilinks_json = values(wikilinks_json),
-       sources_json = values(sources_json),
-       summary = values(summary),
-       body = values(body),
-       source_path = values(source_path),
-       updated_at = values(updated_at)`,
+     (slug, title, type, project, chip, status, tags_json, related_json, wikilinks_json, sources_json, summary, body, source_path, updated_at)
+     values (?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb, ?, ?, ?, ?)
+     on conflict (slug) do update set
+       title = excluded.title,
+       type = excluded.type,
+       project = excluded.project,
+       chip = excluded.chip,
+       status = excluded.status,
+       tags_json = excluded.tags_json,
+       related_json = excluded.related_json,
+       wikilinks_json = excluded.wikilinks_json,
+       sources_json = excluded.sources_json,
+       summary = excluded.summary,
+       body = excluded.body,
+       source_path = excluded.source_path,
+       updated_at = excluded.updated_at`,
     [
       item.slug,
       item.title,
@@ -807,7 +797,14 @@ async function saveUploadedBinary(originalName, buffer) {
   const absolutePath = resolve(UPLOAD_DIR, uploadFilename);
   if (!ensureWithinRoot(absolutePath, UPLOAD_DIR)) throw Object.assign(new Error("Invalid upload path"), { status: 400 });
   await writeFile(absolutePath, buffer);
-  return relative(ROOT, absolutePath).replaceAll("\\", "/");
+  if (isStandaloneMode()) return relative(ROOT, absolutePath).replaceAll("\\", "/");
+  const storagePath = `uploads/${uploadFilename}`;
+  const { error } = await getSupabaseServiceClient()
+    .storage
+    .from(SUPABASE_STORAGE_BUCKET)
+    .upload(storagePath, buffer, { upsert: true, contentType: "application/octet-stream" });
+  if (error) throw error;
+  return `supabase://${SUPABASE_STORAGE_BUCKET}/${storagePath}`;
 }
 
 async function extractPdfToMarkdown(buffer, originalName, storedPath) {
@@ -1383,14 +1380,14 @@ async function runCliTextModel({ provider, systemPrompt, userPrompt, timeoutMs =
   });
 }
 
-async function probeMySqlConnection() {
+async function probePostgresConnection() {
   const startedAt = Date.now();
   await one("select 1 as ok");
   return {
-    name: "mysql",
+    name: "supabase/postgres",
     ok: true,
     duration_ms: Date.now() - startedAt,
-    detail: process.env.DB_NAME || "hive_web",
+    detail: process.env.DB_NAME || "postgres",
   };
 }
 
@@ -1463,10 +1460,10 @@ async function probeCliConnection(provider) {
 async function runStartupProbes() {
   const probes = [];
   try {
-    probes.push(await probeMySqlConnection());
+    probes.push(await probePostgresConnection());
   } catch (error) {
     probes.push({
-      name: "mysql",
+      name: "supabase/postgres",
       ok: false,
       duration_ms: 0,
       detail: error.message || "connection failed",
@@ -1611,7 +1608,8 @@ async function createRawCase(ownerEmail, filename, content) {
       title, owner_email, raw_filename, raw_path, draft_path, question_path, synthesis_path,
       llm_wiki_path, hive_report_path, handoff_path, bee_page_path, bee_report_path,
       current_stage, pr_verdict, approval_status, llm_wiki_mode, last_error, created_at, updated_at
-    ) values (?, ?, ?, ?, '', '', '', '', '', '', '', '', ?, '', 'pending', '', '', ?, ?)`,
+    ) values (?, ?, ?, ?, '', '', '', '', '', '', '', '', ?, '', 'pending', '', '', ?, ?)
+    returning id`,
     [title, ownerEmail, finalFilename, repoRawPath, "raw_submitted", createdAt, createdAt],
   );
   await createEvent(result.insertId, ownerEmail, "raw_submitted", `Created raw note ${repoRawPath}`);
@@ -2745,22 +2743,47 @@ async function handle(request, response) {
     }
     if (request.method === "POST" && pathname === "/api/auth/login") {
       const body = await readJson(request);
-      const user = await one("select * from users where email = ?", [String(body.email || "").trim().toLowerCase()]);
-      if (!user || !verifyPassword(String(body.password || ""), user.password_hash)) {
+      if (isStandaloneMode()) {
+        const user = await one("select id, email, display_name, role, password_hash from profiles where email = ?", [String(body.email || "").trim().toLowerCase()]);
+        if (!user || !verifyPassword(String(body.password || ""), user.password_hash)) {
+          sendJson(response, 401, { error: "Invalid credentials" });
+          return;
+        }
+        const token = randomBytes(24).toString("hex");
+        const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+        await execute("insert into sessions (token, user_id, expires_at, created_at) values (?, ?, ?, ?)", [token, user.id, expiresAt, new Date().toISOString()]);
+        response.setHeader("Set-Cookie", `${LOCAL_SESSION_COOKIE}=${encodeURIComponent(token)}; ${cookieOptions(expiresAt)}`);
+        sendJson(response, 200, { user: { id: user.id, email: user.email, display_name: user.display_name, role: user.role } });
+        return;
+      }
+
+      const { data, error } = await getSupabaseAnonClient().auth.signInWithPassword({
+        email: String(body.email || "").trim().toLowerCase(),
+        password: String(body.password || ""),
+      });
+      if (error || !data?.session?.access_token || !data?.user?.id) {
         sendJson(response, 401, { error: "Invalid credentials" });
         return;
       }
-      const token = randomBytes(24).toString("hex");
-      const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
-      await execute("insert into sessions (token, user_id, expires_at, created_at) values (?, ?, ?, ?)", [token, user.id, sqlDate(expiresAt), sqlDate()]);
-      setSessionCookie(response, token, expiresAt);
-      sendJson(response, 200, { user: { email: user.email, display_name: user.display_name, role: user.role } });
+      setAuthCookies(response, data.session);
+      const profile = await one("select id, email, display_name, role from profiles where id = ?", [data.user.id]);
+      sendJson(response, 200, {
+        user: profile || {
+          id: data.user.id,
+          email: data.user.email || "",
+          display_name: data.user.user_metadata?.display_name || "",
+          role: data.user.user_metadata?.role || "operator",
+        },
+      });
       return;
     }
     if (request.method === "POST" && pathname === "/api/auth/logout") {
-      const token = parseCookies(request)[SESSION_COOKIE];
-      if (token) await execute("delete from sessions where token = ?", [token]);
-      clearSessionCookie(response);
+      const cookies = parseCookies(request);
+      const token = cookies[ACCESS_COOKIE];
+      const localToken = cookies[LOCAL_SESSION_COOKIE];
+      if (isStandaloneMode() && localToken) await execute("delete from sessions where token = ?", [localToken]);
+      if (!isStandaloneMode() && token) await getSupabaseServiceClient().auth.admin.signOut(token).catch(() => {});
+      clearAuthCookies(response);
       sendJson(response, 200, { ok: true });
       return;
     }
@@ -2884,7 +2907,7 @@ await runStartupProbes();
 
 createServer(handle).listen(PORT, "127.0.0.1", () => {
   console.log(`HIVE_WEB workflow server listening at http://127.0.0.1:${PORT}`);
-  console.log(`MySQL database: ${process.env.DB_NAME || "hive_web"}`);
+  console.log(`Supabase Postgres database: ${process.env.DB_NAME || "postgres"}`);
   console.log(`[startup] ask_agent provider: ${ASK_AGENT_PROVIDER}`);
   console.log(`[startup] runtime_agent provider: ${RUNTIME_AGENT_PROVIDER}`);
 });

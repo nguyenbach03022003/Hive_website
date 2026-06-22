@@ -2,7 +2,7 @@ import "dotenv/config";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { closePool, execute, query } from "../../shared/mysql.mjs";
+import { closePool, query } from "../../shared/supabase.mjs";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const ROOT = resolve(__dirname, "..", "..");
@@ -505,18 +505,7 @@ const LIBRARY_END = "<!-- HIVE:LIBRARY:END -->";
 const TOC_START = "<!-- HIVE:TOC:START -->";
 const TOC_END = "<!-- HIVE:TOC:END -->";
 
-async function ensureKnowledgeRelationColumns() {
-  const columns = await query("show columns from knowledge_items");
-  const names = new Set(columns.map((column) => column.Field));
-  const additions = [
-    ["related_json", "alter table knowledge_items add column related_json json null after tags_json"],
-    ["wikilinks_json", "alter table knowledge_items add column wikilinks_json json null after related_json"],
-    ["sources_json", "alter table knowledge_items add column sources_json json null after wikilinks_json"],
-  ];
-  for (const [name, sql] of additions) {
-    if (!names.has(name)) await execute(sql);
-  }
-}
+async function ensureKnowledgeRelationColumns() {}
 
 function libraryRailHtml(item, items) {
   return `${LIBRARY_START}

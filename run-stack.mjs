@@ -2,11 +2,13 @@ import "dotenv/config";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { startManagedLlmWiki } from "./apps/llm-wiki/manager.mjs";
 
 const ROOT = import.meta.dirname;
 const WORKFLOW_PORT = process.env.WORKFLOW_PORT || "8014";
 const WEB_PORT = process.env.WEB_PORT || "8000";
 const WEB_HOST = process.env.WEB_HOST || "0.0.0.0";
+const BEE_WORKER_ENABLED = String(process.env.BEE_WORKER_ENABLED || "true").toLowerCase() !== "false";
 const DAEMON = process.argv.includes("--daemon");
 const REPORT_DIR = resolve(ROOT, "workspace", "report");
 
@@ -30,7 +32,7 @@ function start(name, command, args, options = {}) {
     const scriptLines = [
       ...envLines,
       ...(options.visibleTerminal ? [`$Host.UI.RawUI.WindowTitle=${psQuote(options.windowTitle || name)}`] : []),
-      `Set-Location ${psQuote(ROOT)}`,
+      `Set-Location ${psQuote(options.cwd || ROOT)}`,
       `Set-Content -Path ${psQuote(pidFile)} -Value $PID -Encoding ascii`,
       `& ${psQuote(command)} ${args.map((value) => psQuote(value)).join(" ")}${outputRedirect}`,
     ];
@@ -68,11 +70,12 @@ function start(name, command, args, options = {}) {
       ]
     : "inherit";
   const child = spawn(command, args, {
-    cwd: ROOT,
+    cwd: options.cwd || ROOT,
     shell: false,
     stdio,
     detached: DAEMON,
     env: { ...process.env, ...options.env },
+    windowsHide: options.windowsHide ?? DAEMON,
   });
   if (!DAEMON) {
     child.on("exit", (code, signal) => {
@@ -86,13 +89,16 @@ function start(name, command, args, options = {}) {
 }
 
 const nodeCmd = process.execPath;
+const llmWiki = await startManagedLlmWiki({ root: ROOT, startProcess: start });
 const workflow = start("workflow", nodeCmd, [resolve(ROOT, "apps", "workflow", "server.mjs")], {
   env: { PORT: WORKFLOW_PORT, LLM_WIKI_API_TOKEN: process.env.LLM_WIKI_API_TOKEN || "mindhive-local-token" },
 });
-const beeWorker = start("bee-worker", nodeCmd, [resolve(ROOT, "apps", "workflow", "bee-worker.mjs")], {
-  visibleTerminal: true,
-  windowTitle: "HIVE Bee Agent Logs",
-});
+const beeWorker = BEE_WORKER_ENABLED
+  ? start("bee-worker", nodeCmd, [resolve(ROOT, "apps", "workflow", "bee-worker.mjs")], {
+      visibleTerminal: true,
+      windowTitle: "HIVE Bee Agent Logs",
+    })
+  : { pid: null, kill() {} };
 const website = start("website", nodeCmd, [resolve(ROOT, "apps", "website", "server.mjs")], {
   env: { PORT: WEB_PORT, HOST: WEB_HOST, WORKFLOW_SERVER_BASE: `http://127.0.0.1:${WORKFLOW_PORT}` },
 });
@@ -103,6 +109,7 @@ if (DAEMON) {
     JSON.stringify(
       {
         startedAt: new Date().toISOString(),
+        llmWiki: { pid: llmWiki.child?.pid || null, owned: llmWiki.owned, port: 19828 },
         workflow: { pid: workflow.pid, port: WORKFLOW_PORT },
         beeWorker: { pid: beeWorker.pid },
         website: { pid: website.pid, host: WEB_HOST, port: WEB_PORT },
@@ -118,6 +125,7 @@ if (DAEMON) {
 
 function shutdown(signal) {
   console.log(`Stopping stack on ${signal}...`);
+  if (llmWiki.owned) llmWiki.child?.kill();
   workflow.kill();
   beeWorker.kill();
   website.kill();

@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, relative, resolve } from "node:path";
-import { closePool, execute, query } from "../../shared/mysql.mjs";
+import { closePool, execute, query } from "../../shared/supabase.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const SOURCE_DIR = resolve(ROOT, "workspace", "llm_wiki", "projects", "hive-web", "wiki", "sources");
@@ -116,26 +116,27 @@ async function sourceSnapshot(sourcePath) {
 
 async function upsertSource(caseRow, snapshot, beeStatus = "processing") {
   const modifiedAt = sqlDate(new Date(snapshot.details.mtimeMs));
-  await execute(
+  const result = await execute(
     `insert into sources
        (workflow_case_id, source_path, raw_source_path, file_name, title, source_type, metadata_json,
         content, content_sha256, file_size, file_mtime, bee_status, bee_attempts, created_at, updated_at)
-     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-     on duplicate key update
-       workflow_case_id = coalesce(values(workflow_case_id), workflow_case_id),
-       raw_source_path = values(raw_source_path),
-       file_name = values(file_name),
-       title = values(title),
-       source_type = values(source_type),
-       metadata_json = values(metadata_json),
-       content = values(content),
-       content_sha256 = values(content_sha256),
-       file_size = values(file_size),
-       file_mtime = values(file_mtime),
-       bee_status = values(bee_status),
-       bee_attempts = bee_attempts + 1,
+     values (?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, 1, ?, ?)
+     on conflict (source_path) do update set
+       workflow_case_id = coalesce(excluded.workflow_case_id, sources.workflow_case_id),
+       raw_source_path = excluded.raw_source_path,
+       file_name = excluded.file_name,
+       title = excluded.title,
+       source_type = excluded.source_type,
+       metadata_json = excluded.metadata_json,
+       content = excluded.content,
+       content_sha256 = excluded.content_sha256,
+       file_size = excluded.file_size,
+       file_mtime = excluded.file_mtime,
+       bee_status = excluded.bee_status,
+       bee_attempts = sources.bee_attempts + 1,
        bee_last_error = null,
-       updated_at = values(updated_at)`,
+       updated_at = excluded.updated_at
+     returning id`,
     [
       caseRow?.id || null,
       snapshot.repoPath,
@@ -153,8 +154,7 @@ async function upsertSource(caseRow, snapshot, beeStatus = "processing") {
       sqlDate(),
     ],
   );
-  const rows = await query("select id from sources where source_path = ? limit 1", [snapshot.repoPath]);
-  return { id: rows[0]?.id, sourcePath: snapshot.repoPath };
+  return { id: result.insertId, sourcePath: snapshot.repoPath };
 }
 
 async function linkPublishedKnowledgeItem(sourceRecord) {
@@ -162,7 +162,8 @@ async function linkPublishedKnowledgeItem(sourceRecord) {
   const items = await query("select id from knowledge_items where source_path = ? limit 1", [sourceRecord.sourcePath]);
   if (!items[0]?.id) return;
   await execute(
-    `insert ignore into knowledge_item_sources (knowledge_item_id, source_id, created_at) values (?, ?, ?)`,
+    `insert into knowledge_item_sources (knowledge_item_id, source_id, created_at) values (?, ?, ?)
+     on conflict do nothing`,
     [items[0].id, sourceRecord.id, sqlDate()],
   );
 }
@@ -278,7 +279,7 @@ async function refreshSourceSnapshot(sourceId, snapshot) {
     `update sources
         set title = ?,
             source_type = ?,
-            metadata_json = ?,
+            metadata_json = ?::jsonb,
             content = ?,
             content_sha256 = ?,
             file_size = ?,
@@ -308,7 +309,7 @@ async function processSource(snapshot, caseRow) {
   try {
     sourceRecord = await upsertSource(caseRow, snapshot);
     await linkPublishedKnowledgeItem(sourceRecord);
-    await createEvent(caseRow?.id, actor, "source_indexed", `Source indexed in MySQL: ${sourceRecord.sourcePath}`);
+    await createEvent(caseRow?.id, actor, "source_indexed", `Source indexed in Supabase: ${sourceRecord.sourcePath}`);
     console.log(`[bee-worker] processing ${snapshot.repoPath}${caseRow ? ` for case ${caseRow.id}` : ""}`);
     const result = await runBeeAgent(snapshot.sourcePath);
     await rebuildKnowledgeLibrary();
@@ -336,21 +337,7 @@ async function processSource(snapshot, caseRow) {
   }
 }
 
-async function ensureSourceSchema() {
-  const columns = await query("show columns from sources");
-  const names = new Set(columns.map((column) => column.Field));
-  const additions = [
-    ["bee_status", "alter table sources add column bee_status varchar(32) not null default 'pending' after file_mtime"],
-    ["bee_attempts", "alter table sources add column bee_attempts int unsigned not null default 0 after bee_status"],
-    ["bee_last_error", "alter table sources add column bee_last_error text after bee_attempts"],
-    ["bee_processed_at", "alter table sources add column bee_processed_at datetime(3) null after bee_last_error"],
-  ];
-  for (const [name, sql] of additions) {
-    if (!names.has(name)) await execute(sql);
-  }
-  const indexes = await query("show index from sources where Key_name = 'idx_sources_bee_status'");
-  if (!indexes.length) await execute("alter table sources add index idx_sources_bee_status (bee_status)");
-}
+async function ensureSourceSchema() {}
 
 async function recoverInterruptedWork() {
   await execute(
@@ -372,7 +359,7 @@ async function detectSourceQueue() {
   }
   if (!snapshots.length) return [];
   const rows = await query(
-    `select source_path, content_sha256, bee_status from sources where source_path in (?)`,
+    `select source_path, content_sha256, bee_status from sources where source_path = any(?)`,
     [snapshots.map((snapshot) => snapshot.repoPath)],
   );
   const stored = new Map(rows.map((row) => [row.source_path, row]));
@@ -388,7 +375,7 @@ async function run() {
   await readdir(SOURCE_DIR).catch(() => []);
   await ensureSourceSchema();
   await recoverInterruptedWork();
-  console.log(`[bee-worker] watching ${SOURCE_DIR}; MySQL comparison every ${Math.round(POLL_MS / 1000)}s`);
+  console.log(`[bee-worker] watching ${SOURCE_DIR}; Supabase comparison every ${Math.round(POLL_MS / 1000)}s`);
   while (!stopping) {
     const queue = await detectSourceQueue();
     console.log(`[bee-worker] scan complete: ${queue.length} new or changed source(s)`);

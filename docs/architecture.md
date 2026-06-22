@@ -101,22 +101,28 @@ Responsibilities:
 
 The filesystem remains the source for large artifacts and generated files. MySQL stores state, metadata, and published knowledge bodies.
 
-### Optional llm_wiki Runtime
+### Managed llm_wiki Runtime
 
-The local `llm_wiki` runtime is external to this repository but integrated through:
+`run-stack.mjs` manages the lifecycle of the local `llm_wiki` Tauri runtime as a stack service. It reuses a healthy instance or starts the executable, waits for `/health`, verifies the `hive-web` project registration, and stops only the process it owns.
+
+The upstream application remains a separately versioned GPLv3 dependency because its HTTP API is embedded in the Tauri desktop process; upstream does not currently provide a standalone headless server. Integration is configured through:
 
 - `LLM_WIKI_API_BASE`
 - `LLM_WIKI_API_TOKEN`
 - `workspace/llm_wiki/projects/hive-web/`
+- `LLM_WIKI_EXECUTABLE` when the executable is not in a standard install location
 
 The workflow server can call health, project, and search endpoints. It also supports disk fallback checks when the local wiki page exists on disk.
 
 ## Runtime Topology
 
-`run-stack.mjs` starts both Node services:
+`run-stack.mjs` starts the managed LLM Wiki runtime and the Node services:
 
+- LLM Wiki Tauri runtime: local API on `127.0.0.1:19828`
 - Workflow server: `apps/workflow/server.mjs`
 - Website server: `apps/website/server.mjs`
+
+In Docker these processes share one application container because upstream LLM Wiki binds its API exclusively to loopback. MySQL remains a separate container on an internal Compose network. Xvfb supplies the display required by the Tauri/WebKit runtime without exposing a desktop or the LLM Wiki API to the host.
 
 It maps:
 
@@ -213,4 +219,3 @@ Common status codes:
 | `500` | Unexpected server error. |
 | `502` | Model provider returned an invalid or failed response. |
 | `503` | Required model configuration is missing. |
-
